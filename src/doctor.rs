@@ -1,0 +1,476 @@
+//! `muistio doctor`: find memories that need a human decision.
+//!
+//! Nothing here changes the database. Doctor only lists:
+//!
+//! Similarity uses word sets: folded, cut to [`STEM`] characters, stopwords
+//! and a few generic verbs removed.
+//!
+//! * **Contradiction candidates**: the titles clash (a word one title
+//!   negates, as in "never rebase", "not UTC", "asla", "ei koskaan", the
+//!   other title states) and the two are on the same topic (title or
+//!   whole-text Jaccard at least [`TOPIC_JACCARD`], or anchored to
+//!   overlapping lines of one file). Titles only, because bodies are full of
+//!   examples and code (`ROUTE_NOT_FOUND`) that read as negations. A cheap
+//!   lexical signal: it only flags, and a human decides (`muistio retire`,
+//!   `muistio merge`, or keep both).
+//! * **Near-duplicates**: no title clash, and whole-text Jaccard at least
+//!   [`DUP_JACCARD`] or title Jaccard at least [`DUP_TITLE_JACCARD`]. Fix
+//!   with `muistio merge <keep> <other>`.
+//! * **Retirement candidates**: a memory whose anchored source is missing,
+//!   or that has been suspect for more than `days` and was not injected in
+//!   that time.
+//!
+//! Only memories that can meet in one search are compared: the same project,
+//! or one of them global. Retired memories are ignored.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use anyhow::Result;
+use rusqlite::params;
+
+use crate::lexicon::fold;
+use crate::model::{AnchorState, Memory, Status};
+use crate::search::is_stopword;
+use crate::store::{ListFilter, Store};
+
+/// Characters a word is cut to. Shorter than search's stem so `floats` and
+/// `floating` meet.
+pub const STEM: usize = 5;
+
+/// Whole-text Jaccard at or above which two memories without a title clash
+/// are near-duplicates. Tuned on `eval/synthetic`; see `tests/doctor.rs`.
+pub const DUP_JACCARD: f64 = 0.2;
+
+/// At or above this weighted Jaccard a pair is reported as a duplicate even
+/// when the titles clash (with a note to check): that much shared text is
+/// more often one rule worded twice, with the negation in different places,
+/// than two rules that disagree. The synthetic contradictions share at most
+/// 19%; a duplicate worded twice usually shares more.
+pub const CLASH_DUP_JACCARD: f64 = 0.25;
+
+/// Title Jaccard at or above which two memories without a title clash are
+/// near-duplicates.
+pub const DUP_TITLE_JACCARD: f64 = 0.5;
+
+/// Jaccard (title or whole text) at or above which two memories share a
+/// topic, for contradiction checks.
+pub const TOPIC_JACCARD: f64 = 0.2;
+
+/// Generic verbs that say nothing about a topic ("use", "make").
+const GENERIC: &[&str] = &[
+    "use", "used", "using", "make", "made", "get", "set", "run", "add", "keep", "take", "give",
+    "work", "need", "want", "see", "show", "go", "goes", "come",
+];
+
+/// Negation words (folded). Most negate the words after them.
+const NEGATIONS: &[&str] = &[
+    // English
+    "never", "not", "no", "dont", "don", "without", "instead", "avoid", "cannot", "nor",
+    // Finnish
+    "ei", "ala", "koskaan", "eika", "ilman", // Turkish
+    "asla", "hicbir", "degil", "yok", "olmaz", "yasak",
+];
+
+/// Turkish negations that follow what they negate: "kopya yok" (no
+/// copy), "doğru değil" (not right).
+const NEGATES_BEFORE: &[&str] = &["degil", "yok", "olmaz", "yasak"];
+
+/// How many following content words a negation covers.
+const NEGATION_SPAN: usize = 2;
+
+/// Content words of a text, in order: folded, stemmed, no stopwords. Short
+/// words are kept when they contain a digit (`02`, `14`), so times compare.
+pub fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(fold)
+        .filter(|w| {
+            let n = w.chars().count();
+            (n >= 3
+                || (n >= 2 && w.chars().any(|c| c.is_ascii_digit()))
+                || NEGATIONS.contains(&w.as_str()))
+                && n <= 64
+        })
+        .map(|w| w.chars().take(STEM).collect())
+        .collect()
+}
+
+fn is_negation(w: &str) -> bool {
+    NEGATIONS.contains(&w)
+}
+
+fn is_noise(w: &str) -> bool {
+    static GENERIC_STEMS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        GENERIC
+            .iter()
+            .map(|g| g.chars().take(STEM).collect())
+            .collect()
+    });
+    is_stopword(w) || GENERIC_STEMS.iter().any(|g| g == w)
+}
+
+/// The word set used for similarity: content words without negations.
+fn word_set(words: &[String]) -> BTreeSet<String> {
+    words
+        .iter()
+        .filter(|w| !is_negation(w) && !is_noise(w))
+        .cloned()
+        .collect()
+}
+
+/// Words a text negates, and words it states outside any negation.
+fn polarity(words: &[String]) -> (BTreeSet<String>, BTreeSet<String>) {
+    // (word, negated) for content words, in order.
+    let mut seq: Vec<(String, bool)> = Vec::new();
+    let mut left = 0;
+    for w in words {
+        if is_negation(w) {
+            if NEGATES_BEFORE.contains(&w.as_str()) {
+                for item in seq.iter_mut().rev().take(NEGATION_SPAN) {
+                    item.1 = true;
+                }
+            } else {
+                left = NEGATION_SPAN;
+            }
+            continue;
+        }
+        if is_noise(w) {
+            continue;
+        }
+        seq.push((w.clone(), left > 0));
+        left = left.saturating_sub(1);
+    }
+    let mut negated = BTreeSet::new();
+    let mut stated = BTreeSet::new();
+    for (w, neg) in seq {
+        if neg {
+            negated.insert(w);
+        } else {
+            stated.insert(w);
+        }
+    }
+    (negated, stated)
+}
+
+/// Jaccard similarity where each word weighs its inverse document
+/// frequency: words every note in a project uses count little.
+pub fn weighted_jaccard(
+    a: &BTreeSet<String>,
+    b: &BTreeSet<String>,
+    idf: &HashMap<&str, f64>,
+) -> f64 {
+    let w = |x: &String| idf.get(x.as_str()).copied().unwrap_or(0.0);
+    let shared: f64 = a.intersection(b).map(w).sum();
+    let union: f64 = a.union(b).map(w).sum();
+    if union > 0.0 { shared / union } else { 0.0 }
+}
+
+pub fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count();
+    inter as f64 / (a.len() + b.len() - inter) as f64
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pair {
+    pub a: i64,
+    pub b: i64,
+    pub similarity: f64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Candidate {
+    pub id: i64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Findings {
+    pub duplicates: Vec<Pair>,
+    pub contradictions: Vec<Pair>,
+    pub retire: Vec<Candidate>,
+}
+
+struct Doc {
+    m: Memory,
+    set: BTreeSet<String>,
+    title: BTreeSet<String>,
+    negated: BTreeSet<String>,
+    stated: BTreeSet<String>,
+}
+
+/// Words one title negates that the other states (not negated in both).
+fn title_clash(a: &Doc, b: &Doc) -> Vec<String> {
+    let mut clash: Vec<String> = a
+        .negated
+        .intersection(&b.stated)
+        .chain(b.negated.intersection(&a.stated))
+        .filter(|w| !(a.negated.contains(*w) && b.negated.contains(*w)))
+        .cloned()
+        .collect();
+    clash.sort();
+    clash.dedup();
+    clash
+}
+
+fn comparable(a: &Memory, b: &Memory) -> bool {
+    a.project.is_none() || b.project.is_none() || a.project == b.project
+}
+
+/// Overlapping line spans (or whole files) of the same file.
+fn same_anchor(a: &Memory, b: &Memory) -> Option<String> {
+    for x in &a.anchors {
+        for y in &b.anchors {
+            if x.path.is_none() || x.path != y.path {
+                continue;
+            }
+            let overlap = match (x.line_start, x.line_end, y.line_start, y.line_end) {
+                (Some(s1), Some(e1), Some(s2), Some(e2)) => s1 <= e2 && s2 <= e1,
+                _ => true,
+            };
+            if overlap {
+                return Some(x.target.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Analyse every active or suspect memory.
+pub fn analyse(store: &Store, now: f64, days: f64) -> Result<Findings> {
+    let memories = store.list(&ListFilter {
+        limit: usize::MAX >> 1,
+        ..ListFilter::default()
+    })?;
+    let docs: Vec<Doc> = memories
+        .into_iter()
+        .map(|m| {
+            let tw = words(&m.title);
+            let (negated, stated) = polarity(&tw);
+            Doc {
+                set: word_set(&words(&format!("{}\n{}", m.title, m.body))),
+                title: word_set(&tw),
+                negated,
+                stated,
+                m,
+            }
+        })
+        .collect();
+
+    // Candidate pairs: share at least two words that are not everywhere.
+    let mut postings: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, d) in docs.iter().enumerate() {
+        for w in &d.set {
+            postings.entry(w.as_str()).or_default().push(i);
+        }
+    }
+    let n = docs.len().max(1) as f64;
+    let idf: HashMap<&str, f64> = postings
+        .iter()
+        .map(|(w, l)| (*w, (n / l.len() as f64).ln().max(0.0) + 0.01))
+        .collect();
+    // Words in more than this many notes say little about duplication, and
+    // would make the pair count quadratic on big stores.
+    let common = (docs.len() / 10).clamp(20, 50);
+    let mut shared: HashMap<(usize, usize), usize> = HashMap::new();
+    for list in postings.values().filter(|l| l.len() <= common) {
+        for (x, &i) in list.iter().enumerate() {
+            for &j in &list[x + 1..] {
+                *shared.entry((i, j)).or_default() += 1;
+            }
+        }
+    }
+    let mut pairs: BTreeSet<(usize, usize)> = shared
+        .into_iter()
+        .filter(|&(_, n)| n >= 2)
+        .map(|(p, _)| p)
+        .collect();
+    // Memories anchored to the same file are always compared.
+    let mut by_path: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, d) in docs.iter().enumerate() {
+        for a in &d.m.anchors {
+            if let Some(p) = a.path.as_deref() {
+                by_path.entry(p).or_default().push(i);
+            }
+        }
+    }
+    for list in by_path.values() {
+        for (x, &i) in list.iter().enumerate() {
+            for &j in &list[x + 1..] {
+                if i != j {
+                    pairs.insert((i.min(j), i.max(j)));
+                }
+            }
+        }
+    }
+
+    let mut f = Findings::default();
+    for (i, j) in pairs {
+        let (a, b) = (&docs[i], &docs[j]);
+        if !comparable(&a.m, &b.m) {
+            continue;
+        }
+        let sim = weighted_jaccard(&a.set, &b.set, &idf);
+        let tsim = jaccard(&a.title, &b.title);
+        let (lo, hi) = if a.m.id < b.m.id { (a, b) } else { (b, a) };
+        let clash = title_clash(a, b);
+        let similar = sim >= DUP_JACCARD || tsim >= DUP_TITLE_JACCARD;
+        if clash.is_empty() || sim >= CLASH_DUP_JACCARD {
+            if similar {
+                let mut reason = format!(
+                    "{:.0}% of weighted words, {:.0}% of title words shared",
+                    sim * 100.0,
+                    tsim * 100.0
+                );
+                if !clash.is_empty() {
+                    reason.push_str(&format!(
+                        "; titles differ in negation ({}), check it is not a contradiction",
+                        clash.join(", ")
+                    ));
+                }
+                f.duplicates.push(Pair {
+                    a: lo.m.id,
+                    b: hi.m.id,
+                    similarity: sim.max(tsim),
+                    reason,
+                });
+            }
+            continue;
+        }
+        let anchor = same_anchor(&a.m, &b.m);
+        if sim.max(tsim) < TOPIC_JACCARD && anchor.is_none() {
+            continue;
+        }
+        let mut reason = format!(
+            "{:.0}% of weighted words shared; one title negates what the other states: {}",
+            sim * 100.0,
+            clash.join(", ")
+        );
+        if let Some(t) = anchor {
+            reason.push_str(&format!("; both anchored to {t}"));
+        }
+        f.contradictions.push(Pair {
+            a: lo.m.id,
+            b: hi.m.id,
+            similarity: sim.max(tsim),
+            reason,
+        });
+    }
+    let by_score = |x: &Pair, y: &Pair| {
+        y.similarity
+            .total_cmp(&x.similarity)
+            .then(x.a.cmp(&y.a))
+            .then(x.b.cmp(&y.b))
+    };
+    f.duplicates.sort_by(by_score);
+    f.contradictions.sort_by(by_score);
+    f.retire = retirement_candidates(store, &docs, now, days)?;
+    Ok(f)
+}
+
+fn retirement_candidates(
+    store: &Store,
+    docs: &[Doc],
+    now: f64,
+    days: f64,
+) -> Result<Vec<Candidate>> {
+    let mut out = Vec::new();
+    let mut last_injected = store.connection().prepare_cached(
+        "SELECT ?2 - julianday(max(a)) FROM (SELECT max(at) AS a FROM injection_log \
+             WHERE memory_id = ?1 UNION ALL \
+             SELECT last_at FROM injection_summary WHERE memory_id = ?1)",
+    )?;
+    for d in docs {
+        let m = &d.m;
+        let missing: Vec<&str> = m
+            .anchors
+            .iter()
+            .filter(|a| a.state == AnchorState::Missing)
+            .map(|a| a.target.as_str())
+            .collect();
+        if m.status == Status::Suspect && !missing.is_empty() {
+            out.push(Candidate {
+                id: m.id,
+                reason: format!("source missing: {}", missing.join(", ")),
+            });
+            continue;
+        }
+        if m.status != Status::Suspect {
+            continue;
+        }
+        // Suspect since the last time any broken anchor still matched.
+        let since = m
+            .anchors
+            .iter()
+            .filter(|a| a.state.is_broken())
+            .map(|a| a.verified_at.as_str())
+            .max();
+        let Some(since) = since else { continue };
+        let age: f64 = store.connection().query_row(
+            "SELECT ?1 - julianday(?2)",
+            params![now, since],
+            |r| r.get(0),
+        )?;
+        if age <= days {
+            continue;
+        }
+        let idle: Option<f64> = last_injected.query_row(params![m.id, now], |r| r.get(0))?;
+        if idle.is_none_or(|i| i > days) {
+            out.push(Candidate {
+                id: m.id,
+                reason: format!(
+                    "suspect for {age:.0} days, {}",
+                    match idle {
+                        None => "never injected".to_string(),
+                        Some(i) => format!("last injected {i:.0} days ago"),
+                    }
+                ),
+            });
+        }
+    }
+    out.sort_by_key(|c| c.id);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(t: &str) -> BTreeSet<String> {
+        word_set(&words(t))
+    }
+
+    #[test]
+    fn words_fold_stem_and_keep_times() {
+        assert_eq!(
+            words("Backups run at 02:00, not Päivämäärä"),
+            vec!["backu", "run", "02", "00", "not", "paiva"]
+        );
+    }
+
+    #[test]
+    fn negation_covers_the_next_few_content_words() {
+        let (neg, stated) = polarity(&words(
+            "Merge with merge commits; never rebase shared branches",
+        ));
+        assert!(neg.contains("rebas") && neg.contains("share"));
+        assert!(stated.contains("merge") && !stated.contains("rebas"));
+    }
+
+    #[test]
+    fn turkish_yok_and_degil_negate_the_words_before_them() {
+        let (neg, stated) = polarity(&words("Geçici çözüm yok; kök neden düzeltilir"));
+        assert!(neg.contains("gecic") && neg.contains("cozum"), "{neg:?}");
+        assert!(stated.contains("duzel"), "{stated:?}");
+    }
+
+    #[test]
+    fn jaccard_bounds() {
+        assert_eq!(jaccard(&set("alpha beta"), &set("alpha beta")), 1.0);
+        assert_eq!(jaccard(&set("alpha"), &set("gamma")), 0.0);
+        assert_eq!(jaccard(&BTreeSet::new(), &BTreeSet::new()), 0.0);
+    }
+}

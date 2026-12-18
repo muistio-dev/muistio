@@ -1,0 +1,1610 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
+
+use crate::model::{
+    Anchor, AnchorState, Kind, Memory, NewAnchor, NewMemory, Origin, Scope, Status, Suggestion,
+    SuggestionStatus,
+};
+
+/// Ordered schema migrations. Each entry runs once; the index + 1 is the
+/// version recorded in `PRAGMA user_version`. Never edit a shipped entry:
+/// append a new one.
+const MIGRATIONS: &[&str] = &[
+    // v1: the phase 1 data model.
+    r#"
+    CREATE TABLE memory (
+        id          INTEGER PRIMARY KEY,
+        kind        TEXT NOT NULL CHECK (kind IN ('rule', 'fact', 'event', 'decision')),
+        -- How the memory was written. v1 writes only on purpose; 'auto' is
+        -- reserved so automatic capture can be added later without a
+        -- migration, behind an approval gate.
+        origin      TEXT NOT NULL CHECK (origin IN ('manual', 'approved_suggestion', 'auto')),
+        title       TEXT NOT NULL,
+        body        TEXT NOT NULL,
+        project     TEXT,
+        status      TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspect', 'retired')),
+        confidence  REAL NOT NULL DEFAULT 1.0,
+        created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        last_used_at TEXT
+    );
+
+    CREATE TABLE anchor (
+        id          INTEGER PRIMARY KEY,
+        memory_id   INTEGER NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+        kind        TEXT NOT NULL CHECK (kind IN ('file_span', 'commit', 'url', 'symbol')),
+        target      TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        verified_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+    CREATE INDEX anchor_memory ON anchor(memory_id);
+
+    CREATE TABLE link (
+        from_id  INTEGER NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+        to_id    INTEGER NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+        relation TEXT NOT NULL CHECK (relation IN ('supersedes', 'contradicts', 'relates')),
+        PRIMARY KEY (from_id, to_id, relation)
+    );
+
+    CREATE TABLE injection_log (
+        id         INTEGER PRIMARY KEY,
+        memory_id  INTEGER NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+        session_id TEXT NOT NULL,
+        hook       TEXT NOT NULL,
+        tokens     INTEGER NOT NULL,
+        used       INTEGER,
+        at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+
+    CREATE VIRTUAL TABLE memory_fts USING fts5(
+        title, body, content='memory', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+    );
+    CREATE TRIGGER memory_ai AFTER INSERT ON memory BEGIN
+        INSERT INTO memory_fts(rowid, title, body) VALUES (new.id, new.title, new.body);
+    END;
+    CREATE TRIGGER memory_ad AFTER DELETE ON memory BEGIN
+        INSERT INTO memory_fts(memory_fts, rowid, title, body) VALUES ('delete', old.id, old.title, old.body);
+    END;
+    CREATE TRIGGER memory_au AFTER UPDATE OF title, body ON memory BEGIN
+        INSERT INTO memory_fts(memory_fts, rowid, title, body) VALUES ('delete', old.id, old.title, old.body);
+        INSERT INTO memory_fts(rowid, title, body) VALUES (new.id, new.title, new.body);
+    END;
+    "#,
+    // v2: lifecycle columns, anchor check state, pending suggestions.
+    r#"
+    ALTER TABLE memory ADD COLUMN updated_at TEXT;
+    ALTER TABLE memory ADD COLUMN status_reason TEXT;
+    ALTER TABLE memory ADD COLUMN source_key TEXT;
+    CREATE UNIQUE INDEX memory_source_key ON memory(source_key) WHERE source_key IS NOT NULL;
+    CREATE INDEX memory_project_status ON memory(project, status);
+
+    -- file_span / symbol: normalized file path; commit: repository root.
+    ALTER TABLE anchor ADD COLUMN path TEXT;
+    ALTER TABLE anchor ADD COLUMN line_start INTEGER;
+    ALTER TABLE anchor ADD COLUMN line_end INTEGER;
+    -- Size and mtime (ns) seen when the fingerprint was last computed: if both
+    -- are unchanged the file is not read again.
+    ALTER TABLE anchor ADD COLUMN file_size INTEGER;
+    ALTER TABLE anchor ADD COLUMN file_mtime INTEGER;
+    ALTER TABLE anchor ADD COLUMN state TEXT NOT NULL DEFAULT 'ok'
+        CHECK (state IN ('ok', 'changed', 'missing', 'unverifiable', 'error'));
+    ALTER TABLE anchor ADD COLUMN reason TEXT;
+    ALTER TABLE anchor ADD COLUMN checked_at TEXT;
+    CREATE INDEX anchor_path ON anchor(path);
+
+    -- A lesson Muistio proposes. It is NOT a memory until the user approves it.
+    CREATE TABLE suggestion (
+        id          INTEGER PRIMARY KEY,
+        kind        TEXT NOT NULL CHECK (kind IN ('rule', 'fact', 'event', 'decision')),
+        title       TEXT NOT NULL,
+        body        TEXT NOT NULL,
+        project     TEXT,
+        session_id  TEXT,
+        text_key    TEXT NOT NULL UNIQUE,
+        status      TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+        memory_id   INTEGER REFERENCES memory(id) ON DELETE SET NULL,
+        created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        decided_at  TEXT
+    );
+    CREATE INDEX injection_session ON injection_log(session_id);
+    "#,
+    // v3: aliases, indexed with the title and body.
+    r#"
+    ALTER TABLE memory ADD COLUMN aliases TEXT NOT NULL DEFAULT '';
+    DROP TRIGGER memory_ai;
+    DROP TRIGGER memory_ad;
+    DROP TRIGGER memory_au;
+    DROP TABLE memory_fts;
+    CREATE VIRTUAL TABLE memory_fts USING fts5(
+        title, body, aliases, content='memory', content_rowid='id',
+        tokenize='unicode61 remove_diacritics 2'
+    );
+    CREATE TRIGGER memory_ai AFTER INSERT ON memory BEGIN
+        INSERT INTO memory_fts(rowid, title, body, aliases) VALUES (new.id, new.title, new.body, new.aliases);
+    END;
+    CREATE TRIGGER memory_ad AFTER DELETE ON memory BEGIN
+        INSERT INTO memory_fts(memory_fts, rowid, title, body, aliases)
+        VALUES ('delete', old.id, old.title, old.body, old.aliases);
+    END;
+    CREATE TRIGGER memory_au AFTER UPDATE OF title, body, aliases ON memory BEGIN
+        INSERT INTO memory_fts(memory_fts, rowid, title, body, aliases)
+        VALUES ('delete', old.id, old.title, old.body, old.aliases);
+        INSERT INTO memory_fts(rowid, title, body, aliases) VALUES (new.id, new.title, new.body, new.aliases);
+    END;
+    INSERT INTO memory_fts(memory_fts) VALUES ('rebuild');
+    "#,
+    // v4: a covering index for the hooks. Bodies are often longer than a
+    // page, and SQLite stores the columns after `body` (status, project,
+    // created_at, aliases) behind it in overflow pages: reading a memory's
+    // status walked its whole body. Hooks read kind, status, scope, age,
+    // size, title and aliases only, through `memory_hot` (queries name it
+    // with INDEXED BY).
+    r#"
+    ALTER TABLE memory ADD COLUMN size INTEGER NOT NULL DEFAULT 0;
+    UPDATE memory SET size = length(title) + length(body);
+    CREATE TRIGGER memory_size_ai AFTER INSERT ON memory BEGIN
+        UPDATE memory SET size = length(new.title) + length(new.body) WHERE id = new.id;
+    END;
+    CREATE TRIGGER memory_size_au AFTER UPDATE OF title, body ON memory BEGIN
+        UPDATE memory SET size = length(new.title) + length(new.body) WHERE id = new.id;
+    END;
+    CREATE INDEX memory_hot
+        ON memory (id, status, project, kind, created_at, updated_at, size, title, aliases);
+    "#,
+    // v5: usage. `injection_log.used` is set when a memory injected earlier
+    // in a session turns out relevant to a later prompt or file there.
+    r#"
+    CREATE INDEX injection_used ON injection_log(memory_id, session_id) WHERE used = 1;
+    "#,
+    // v6: the owner's order. `index_pos` is a memory's place among the
+    // links of the auto-memory index (MEMORY.md) it was imported from, 0
+    // first; NULL when it is not linked there. Session start follows it.
+    r#"
+    ALTER TABLE memory ADD COLUMN index_pos INTEGER;
+    DROP INDEX memory_hot;
+    CREATE INDEX memory_hot
+        ON memory (id, status, project, kind, created_at, updated_at, size, title, aliases, index_pos);
+    "#,
+    // v7: context resets. After a compaction or /clear the model no longer
+    // has what was injected before; injections up to `after_id` then stop
+    // counting as "already in context" for that session.
+    r#"
+    CREATE TABLE context_reset (
+        session_id TEXT NOT NULL,
+        after_id   INTEGER NOT NULL,
+        at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+    CREATE INDEX context_reset_session ON context_reset(session_id);
+    "#,
+    // v8: the work log (see `worklog`): files each session wrote, and the
+    // commits that touched them.
+    r#"
+    CREATE TABLE work_file (
+        session_id      TEXT NOT NULL,
+        session_project TEXT NOT NULL,
+        project         TEXT NOT NULL,
+        path            TEXT NOT NULL,
+        shown           TEXT NOT NULL,
+        tool            TEXT NOT NULL,
+        edits           INTEGER NOT NULL DEFAULT 1,
+        first_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        last_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        PRIMARY KEY (session_id, path)
+    );
+    CREATE INDEX work_file_project ON work_file(project, last_at);
+    CREATE INDEX work_file_session_project ON work_file(session_project, last_at);
+    CREATE TABLE work_commit (
+        session_id TEXT NOT NULL,
+        repo       TEXT NOT NULL,
+        sha        TEXT NOT NULL,
+        subject    TEXT NOT NULL,
+        PRIMARY KEY (session_id, repo, sha)
+    );
+    CREATE TABLE work_session (
+        session_id   TEXT PRIMARY KEY,
+        refreshed_at TEXT NOT NULL
+    );
+    "#,
+    // v9: a machine-independent id for `sync` (filled by `sync::ensure_uids`).
+    r#"
+    ALTER TABLE memory ADD COLUMN uid TEXT;
+    CREATE UNIQUE INDEX memory_uid ON memory(uid);
+    "#,
+    // v10: Chinese and Japanese are indexed as overlapping character pairs
+    // (see `cjk`). The triggers pass every column through
+    // `muistio_index_text`, which `Store` registers on each connection, and
+    // the index is filled again the same way. Text in other scripts is
+    // indexed exactly as before. Never use the FTS 'rebuild' command from
+    // here on: it reads the columns raw and would undo the pairs.
+    r#"
+    DROP TRIGGER memory_ai;
+    DROP TRIGGER memory_ad;
+    DROP TRIGGER memory_au;
+    CREATE TRIGGER memory_ai AFTER INSERT ON memory BEGIN
+        INSERT INTO memory_fts(rowid, title, body, aliases) VALUES (new.id,
+            muistio_index_text(new.title), muistio_index_text(new.body),
+            muistio_index_text(new.aliases));
+    END;
+    CREATE TRIGGER memory_ad AFTER DELETE ON memory BEGIN
+        INSERT INTO memory_fts(memory_fts, rowid, title, body, aliases) VALUES ('delete', old.id,
+            muistio_index_text(old.title), muistio_index_text(old.body),
+            muistio_index_text(old.aliases));
+    END;
+    CREATE TRIGGER memory_au AFTER UPDATE OF title, body, aliases ON memory BEGIN
+        INSERT INTO memory_fts(memory_fts, rowid, title, body, aliases) VALUES ('delete', old.id,
+            muistio_index_text(old.title), muistio_index_text(old.body),
+            muistio_index_text(old.aliases));
+        INSERT INTO memory_fts(rowid, title, body, aliases) VALUES (new.id,
+            muistio_index_text(new.title), muistio_index_text(new.body),
+            muistio_index_text(new.aliases));
+    END;
+    INSERT INTO memory_fts(memory_fts) VALUES ('delete-all');
+    INSERT INTO memory_fts(rowid, title, body, aliases)
+        SELECT id, muistio_index_text(title), muistio_index_text(body), muistio_index_text(aliases)
+        FROM memory;
+    "#,
+    // v11: `size` counts a Han character as 3.5 and a kana as 1.5 (see
+    // `cjk::ranking_len`, registered as `muistio_size`), so Chinese and
+    // Japanese notes no longer look short beside notes in other languages.
+    // Only `size` changes: no other trigger fires on it.
+    r#"
+    DROP TRIGGER memory_size_ai;
+    DROP TRIGGER memory_size_au;
+    CREATE TRIGGER memory_size_ai AFTER INSERT ON memory BEGIN
+        UPDATE memory SET size = muistio_size(new.title) + muistio_size(new.body) WHERE id = new.id;
+    END;
+    CREATE TRIGGER memory_size_au AFTER UPDATE OF title, body ON memory BEGIN
+        UPDATE memory SET size = muistio_size(new.title) + muistio_size(new.body) WHERE id = new.id;
+    END;
+    UPDATE memory SET size = muistio_size(title) + muistio_size(body);
+    "#,
+    // v12: `memory_hot` no longer repeats title and aliases. No query read
+    // them through it (they read the table row), and they were most of its
+    // size: about 270 bytes a memory.
+    r#"
+    DROP INDEX memory_hot;
+    CREATE INDEX memory_hot
+        ON memory (id, status, project, kind, created_at, updated_at, size, index_pos);
+    "#,
+    // v13: the injection log is kept for [`LOG_KEEP_DAYS`] (see
+    // `prune_log`); what older sessions add to each memory's figures is
+    // kept here, so usage, the panel and doctor read the same as before.
+    r#"
+    CREATE TABLE injection_summary (
+        memory_id     INTEGER PRIMARY KEY REFERENCES memory(id) ON DELETE CASCADE,
+        injected      INTEGER NOT NULL,
+        used_sessions INTEGER NOT NULL,
+        last_at       TEXT NOT NULL
+    );
+    CREATE TABLE housekeeping (
+        name    TEXT PRIMARY KEY,
+        done_at REAL NOT NULL
+    );
+    "#,
+];
+
+/// Sessions whose last injection is older than this many days are folded
+/// into `injection_summary` and leave the injection log.
+pub const LOG_KEEP_DAYS: f64 = 90.0;
+
+/// The base session of a context key (`session` or `session/agent`).
+const BASE_SESSION: &str = "CASE WHEN instr(session_id, '/') > 0 \
+     THEN substr(session_id, 1, instr(session_id, '/') - 1) ELSE session_id END";
+
+/// Migrations (1-based versions) that rewrite most of the store: v10 fills
+/// the index again, v11 rewrites every row, v12 rebuilds an index. Upgrading
+/// an existing store through one of them leaves its old pages free, often
+/// a quarter of the file or more, so the upgrade ends with a VACUUM.
+const REWRITING: &[usize] = &[10, 11, 12];
+
+pub struct Store {
+    conn: Connection,
+}
+
+pub struct DoctorReport {
+    pub schema_version: usize,
+    pub memory_count: i64,
+    pub fts5: bool,
+}
+
+/// Filter for [`Store::list`].
+#[derive(Clone, Debug)]
+pub struct ListFilter {
+    pub scope: Scope,
+    pub kind: Option<Kind>,
+    /// Empty means active and suspect.
+    pub statuses: Vec<Status>,
+    pub limit: usize,
+}
+
+impl Default for ListFilter {
+    fn default() -> Self {
+        Self {
+            scope: Scope::All,
+            kind: None,
+            statuses: Vec::new(),
+            limit: 100,
+        }
+    }
+}
+
+/// The current time as a Julian day number, the unit SQLite's `julianday()`
+/// uses. Passing it in keeps ranking deterministic in tests.
+pub fn julian_now() -> f64 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    secs / 86_400.0 + 2_440_587.5
+}
+
+const MEMORY_COLS: &str = "m.id, m.kind, m.origin, m.title, m.body, m.project, m.status, \
+     m.status_reason, m.confidence, m.created_at, m.updated_at, m.source_key, m.aliases";
+
+/// Aliases are stored one per line.
+pub(crate) fn join_aliases(aliases: &[String]) -> String {
+    aliases
+        .iter()
+        .map(|a| a.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|a| !a.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) fn split_aliases(stored: &str) -> Vec<String> {
+    stored
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn memory_from_row(r: &Row<'_>) -> rusqlite::Result<Memory> {
+    Ok(Memory {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        origin: r.get(2)?,
+        title: r.get(3)?,
+        body: r.get(4)?,
+        project: r.get(5)?,
+        status: r.get(6)?,
+        status_reason: r.get(7)?,
+        confidence: r.get(8)?,
+        created_at: r.get(9)?,
+        updated_at: r.get(10)?,
+        source_key: r.get(11)?,
+        aliases: split_aliases(&r.get::<_, String>(12)?),
+        anchors: Vec::new(),
+    })
+}
+
+const ANCHOR_COLS: &str = "id, memory_id, kind, target, path, line_start, line_end, fingerprint, \
+     file_size, file_mtime, state, reason, checked_at, verified_at";
+
+fn anchor_from_row(r: &Row<'_>) -> rusqlite::Result<Anchor> {
+    Ok(Anchor {
+        id: r.get(0)?,
+        memory_id: r.get(1)?,
+        kind: r.get(2)?,
+        target: r.get(3)?,
+        path: r.get(4)?,
+        line_start: r.get(5)?,
+        line_end: r.get(6)?,
+        fingerprint: r.get(7)?,
+        file_size: r.get(8)?,
+        file_mtime: r.get(9)?,
+        state: r.get(10)?,
+        reason: r.get(11)?,
+        checked_at: r.get(12)?,
+        verified_at: r.get(13)?,
+    })
+}
+
+const SUGGESTION_COLS: &str =
+    "id, kind, title, body, project, session_id, status, memory_id, created_at";
+
+fn suggestion_from_row(r: &Row<'_>) -> rusqlite::Result<Suggestion> {
+    Ok(Suggestion {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        title: r.get(2)?,
+        body: r.get(3)?,
+        project: r.get(4)?,
+        session_id: r.get(5)?,
+        status: r.get(6)?,
+        memory_id: r.get(7)?,
+        created_at: r.get(8)?,
+    })
+}
+
+/// SQL fragment (starting with ` AND`) restricting `m.project` to `scope`.
+pub(crate) fn scope_sql(scope: &Scope, params: &mut Vec<Value>) -> String {
+    match scope {
+        Scope::All => String::new(),
+        Scope::Global => " AND m.project IS NULL".to_string(),
+        Scope::Project(p) => {
+            params.push(Value::Text(p.clone()));
+            format!(" AND (m.project IS NULL OR m.project = ?{})", params.len())
+        }
+    }
+}
+
+/// Keep the `-wal` file when the last connection closes. Hooks open and close
+/// the database once per process; without this every call recreates the WAL
+/// and shared-memory files, which costs several milliseconds on Windows.
+/// Best effort: on failure SQLite simply keeps its default.
+fn persist_wal(conn: &Connection) {
+    let mut on: std::os::raw::c_int = 1;
+    // SAFETY: `handle()` is the live connection owned by `conn`; the file
+    // control reads one int through the pointer, which outlives the call.
+    unsafe {
+        rusqlite::ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            rusqlite::ffi::SQLITE_FCNTL_PERSIST_WAL,
+            (&raw mut on).cast(),
+        );
+    }
+}
+
+const NOW_SQL: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
+
+impl Store {
+    /// Open (creating if needed) the database and bring its schema up to date.
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("cannot create {}", dir.display()))?;
+        }
+        let conn =
+            Connection::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+        Self::from_connection(conn)
+    }
+
+    /// Open for a hook: like [`Store::open`], but closing does not
+    /// checkpoint the WAL into the database file. That checkpoint fsyncs
+    /// the database, which on Windows cost 7 to 20 ms per hook process, and
+    /// the empty WAL it leaves makes the next hook's first commit pay for a
+    /// fresh WAL header too. Committed data is safe either way (it is in the
+    /// WAL); SQLite still checkpoints when the WAL reaches 1 000 pages, and
+    /// any other muistio command checkpoints when it closes.
+    pub fn open_for_hook(path: &Path) -> Result<Self> {
+        let store = Self::open(path)?;
+        store.conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )?;
+        Ok(store)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::from_connection(Connection::open_in_memory()?)
+    }
+
+    /// An in-memory copy of the database at `path`, which is opened read-only
+    /// and never changed. Used by `muistio eval`, whose hook runs write to the
+    /// injection log and may move memories to suspect.
+    pub fn open_copy(path: &Path) -> Result<Self> {
+        anyhow::ensure!(path.exists(), "no database at {}", path.display());
+        let src = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("cannot open {}", path.display()))?;
+        let mut dst = Connection::open_in_memory()?;
+        rusqlite::backup::Backup::new(&src, &mut dst)?
+            .run_to_completion(1024, std::time::Duration::ZERO, None)
+            .with_context(|| format!("cannot copy {}", path.display()))?;
+        drop(src);
+        Self::from_connection(dst)
+    }
+
+    fn from_connection(mut conn: Connection) -> Result<Self> {
+        // synchronous=NORMAL is durable across application crashes in WAL mode
+        // and saves an fsync per hook call. mmap: every hook is a new process
+        // with a cold page cache, and a search reads many FTS pages; mapped
+        // reads skip a system call per page (about 40% of a search on a
+        // store of 6 000 memories, measured on Windows).
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; \
+             PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 2000; \
+             PRAGMA journal_size_limit = 0; PRAGMA mmap_size = 268435456;",
+        )?;
+        persist_wal(&conn);
+        conn.create_scalar_function(
+            "muistio_index_text",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let text: String = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                Ok(crate::cjk::index_text(&text).into_owned())
+            },
+        )?;
+        conn.create_scalar_function(
+            "muistio_size",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let text: String = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                Ok(crate::cjk::ranking_len(&text))
+            },
+        )?;
+        migrate(&mut conn)?;
+        Ok(Self { conn })
+    }
+
+    pub fn schema_version(&self) -> Result<usize> {
+        let v: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        Ok(v as usize)
+    }
+
+    pub fn doctor(&self) -> Result<DoctorReport> {
+        let memory_count = self
+            .conn
+            .query_row("SELECT count(*) FROM memory", [], |r| r.get(0))?;
+        let fts5 = self
+            .conn
+            .query_row(
+                "SELECT count(*) FROM memory_fts WHERE memory_fts MATCH 'x'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .is_ok();
+        Ok(DoctorReport {
+            schema_version: self.schema_version()?,
+            memory_count,
+            fts5,
+        })
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// One memory with its anchors, retired ones included.
+    pub fn get(&self, id: i64) -> Result<Option<Memory>> {
+        Ok(self.get_many(&[id])?.pop())
+    }
+
+    /// Memories by id, in the order given; unknown ids are skipped.
+    pub fn get_many(&self, ids: &[i64]) -> Result<Vec<Memory>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT {MEMORY_COLS} FROM memory m WHERE m.id IN ({list})");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut by_id: HashMap<i64, Memory> = stmt
+            .query_map([], memory_from_row)?
+            .map(|m| m.map(|m| (m.id, m)))
+            .collect::<rusqlite::Result<_>>()?;
+        let mut anchors = self.anchors_for(ids)?;
+        Ok(ids
+            .iter()
+            .filter_map(|id| {
+                let mut m = by_id.remove(id)?;
+                m.anchors = anchors.remove(id).unwrap_or_default();
+                Some(m)
+            })
+            .collect())
+    }
+
+    /// Ids of the memories written around `id` in `scope`, oldest first:
+    /// up to `before` written before it, `id` itself, up to `after` written
+    /// after it. Active and suspect memories only (and `id` in any state).
+    /// Empty when `id` does not exist.
+    pub fn timeline(
+        &self,
+        id: i64,
+        scope: &Scope,
+        before: usize,
+        after: usize,
+    ) -> Result<Vec<i64>> {
+        let Some(at): Option<String> = self
+            .conn
+            .query_row("SELECT created_at FROM memory WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+        else {
+            return Ok(Vec::new());
+        };
+        let side = |cmp: &str, order: &str, n: usize| -> Result<Vec<i64>> {
+            let mut params: Vec<Value> = vec![Value::Text(at.clone()), Value::Integer(id)];
+            let sql = format!(
+                "SELECT m.id FROM memory m WHERE m.status IN ('active', 'suspect') \
+                 AND (m.created_at, m.id) {cmp} (?1, ?2){} \
+                 ORDER BY m.created_at {order}, m.id {order} LIMIT {n}",
+                scope_sql(scope, &mut params)
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let ids = stmt
+                .query_map(rusqlite::params_from_iter(params), |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?;
+            Ok(ids)
+        };
+        let mut out = side("<", "DESC", before)?;
+        out.reverse();
+        out.push(id);
+        out.extend(side(">", "ASC", after)?);
+        Ok(out)
+    }
+
+    /// Memories matching `filter`, newest first, with anchors.
+    pub fn list(&self, filter: &ListFilter) -> Result<Vec<Memory>> {
+        let mut params: Vec<Value> = Vec::new();
+        let mut sql = format!("SELECT {MEMORY_COLS} FROM memory m WHERE 1=1");
+        sql.push_str(&scope_sql(&filter.scope, &mut params));
+        if let Some(kind) = filter.kind {
+            params.push(Value::Text(kind.as_str().into()));
+            sql.push_str(&format!(" AND m.kind = ?{}", params.len()));
+        }
+        let statuses: Vec<Status> = if filter.statuses.is_empty() {
+            vec![Status::Active, Status::Suspect]
+        } else {
+            filter.statuses.clone()
+        };
+        let quoted = statuses
+            .iter()
+            .map(|s| format!("'{}'", s.as_str()))
+            .collect::<Vec<_>>()
+            .join(",");
+        sql.push_str(&format!(" AND m.status IN ({quoted})"));
+        params.push(Value::Integer(filter.limit as i64));
+        sql.push_str(&format!(" ORDER BY m.id DESC LIMIT ?{}", params.len()));
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut out: Vec<Memory> = stmt
+            .query_map(params_from_iter(params), memory_from_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        let ids: Vec<i64> = out.iter().map(|m| m.id).collect();
+        let mut anchors = self.anchors_for(&ids)?;
+        for m in &mut out {
+            m.anchors = anchors.remove(&m.id).unwrap_or_default();
+        }
+        Ok(out)
+    }
+
+    /// Anchors of the given memories, keyed by memory id, in id order.
+    pub fn anchors_for(&self, memory_ids: &[i64]) -> Result<HashMap<i64, Vec<Anchor>>> {
+        let mut out: HashMap<i64, Vec<Anchor>> = HashMap::new();
+        if memory_ids.is_empty() {
+            return Ok(out);
+        }
+        let list = memory_ids
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql =
+            format!("SELECT {ANCHOR_COLS} FROM anchor WHERE memory_id IN ({list}) ORDER BY id");
+        let mut stmt = self.conn.prepare(&sql)?;
+        for a in stmt.query_map([], anchor_from_row)? {
+            let a = a?;
+            out.entry(a.memory_id).or_default().push(a);
+        }
+        Ok(out)
+    }
+
+    /// Soft delete: the memory stays in the database (and in `show`) but is
+    /// never searched or injected again. Returns false if no such active or
+    /// suspect memory exists.
+    pub fn retire(&self, id: i64, reason: Option<&str>) -> Result<bool> {
+        let n = self.conn.execute(
+            &format!(
+                "UPDATE memory SET status = 'retired', status_reason = ?2, updated_at = {NOW_SQL} \
+                 WHERE id = ?1 AND status != 'retired'"
+            ),
+            params![id, reason.unwrap_or("forgotten")],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Links from `id`: (relation, other id), ordered.
+    pub fn links_from(&self, id: i64) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT relation, to_id FROM link WHERE from_id = ?1 ORDER BY relation, to_id",
+        )?;
+        let out = stmt
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(out)
+    }
+
+    /// Hard delete: removes the memory, its anchors, links and injection log.
+    pub fn delete(&self, id: i64) -> Result<bool> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM memory WHERE id = ?1", [id])?
+            == 1)
+    }
+
+    /// Set active/suspect with a reason. Retired memories are left alone.
+    pub fn set_status(&self, id: i64, status: Status, reason: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE memory SET status = ?2, status_reason = ?3 WHERE id = ?1 AND status != 'retired'",
+            params![id, status, reason],
+        )?;
+        Ok(())
+    }
+
+    /// Record the result of checking one anchor. `matched` also moves
+    /// `verified_at`, the last time the source was seen unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_anchor_check(
+        &self,
+        anchor_id: i64,
+        state: AnchorState,
+        reason: Option<&str>,
+        file_size: Option<i64>,
+        file_mtime: Option<i64>,
+        matched: bool,
+    ) -> Result<()> {
+        self.conn.execute(
+            &format!(
+                "UPDATE anchor SET state = ?2, reason = ?3, file_size = ?4, file_mtime = ?5, checked_at = {NOW_SQL}, \
+                 verified_at = CASE WHEN ?6 THEN {NOW_SQL} ELSE verified_at END WHERE id = ?1"
+            ),
+            params![anchor_id, state, reason, file_size, file_mtime, matched],
+        )?;
+        Ok(())
+    }
+
+    /// Point an anchor at a new path (its file was renamed).
+    pub(crate) fn move_anchor(&self, anchor_id: i64, path: &str, target: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE anchor SET path = ?2, target = ?3 WHERE id = ?1",
+            params![anchor_id, path, target],
+        )?;
+        Ok(())
+    }
+
+    /// Memory ids (active or suspect) with a file_span or symbol anchor on `path`.
+    pub fn memories_anchored_at(&self, path: &str, scope: &Scope) -> Result<Vec<i64>> {
+        let mut params = vec![Value::Text(path.to_string())];
+        let sql = format!(
+            "SELECT DISTINCT m.id FROM anchor a JOIN memory m INDEXED BY memory_hot ON m.id = a.memory_id \
+             WHERE a.path = ?1 AND a.kind IN ('file_span', 'symbol') AND m.status != 'retired'{} \
+             ORDER BY m.id",
+            scope_sql(scope, &mut params)
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let ids = stmt
+            .query_map(params_from_iter(params), |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
+    /// Record that these memories were injected into a session.
+    pub fn log_injection(&self, session_id: &str, hook: &str, items: &[(i64, u32)]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO injection_log (memory_id, session_id, hook, tokens) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (id, tokens) in items {
+                stmt.execute(params![id, session_id, hook, tokens])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Memory ids already injected into this session.
+    /// Mark memories injected earlier in this session as used: they were
+    /// relevant again later. Returns how many log rows changed.
+    pub fn mark_used(&self, session_id: &str, ids: &[i64]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        Ok(self.conn.execute(
+            &format!(
+                "UPDATE injection_log SET used = 1 \
+                 WHERE session_id = ?1 AND used IS NULL AND memory_id IN ({list})"
+            ),
+            [session_id],
+        )?)
+    }
+
+    /// For each memory that was ever used, in how many sessions.
+    /// Set `index_pos` for the memories with the given `source_key`s (a
+    /// position, or None for "not linked in the index"). Other memories are
+    /// not touched. Writes only rows that change; returns how many did.
+    pub fn set_index_positions(&self, positions: &HashMap<String, Option<i64>>) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut changed = 0;
+        {
+            let mut read = tx.prepare("SELECT id, index_pos FROM memory WHERE source_key = ?1")?;
+            let mut write = tx.prepare("UPDATE memory SET index_pos = ?2 WHERE id = ?1")?;
+            for (key, wanted) in positions {
+                let row: Option<(i64, Option<i64>)> = read
+                    .query_row([key], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?;
+                if let Some((id, stored)) = row
+                    && stored != *wanted
+                {
+                    write.execute(params![id, wanted])?;
+                    changed += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub fn usage_counts(&self) -> Result<HashMap<i64, u32>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            // A context key is `session` or `session/agent`; usage counts
+            // sessions, not the subagents inside one. Pruned sessions are
+            // whole sessions, so the two parts never count one twice.
+            "SELECT memory_id, sum(n) FROM ( \
+             SELECT memory_id, count(DISTINCT {BASE_SESSION}) AS n \
+             FROM injection_log INDEXED BY injection_used WHERE used = 1 GROUP BY memory_id \
+             UNION ALL SELECT memory_id, used_sessions FROM injection_summary \
+             WHERE used_sessions > 0) GROUP BY memory_id"
+        ))?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Memories injected into this context since its last reset: what the
+    /// model can still see.
+    pub fn injected_in_session(&self, session_id: &str) -> Result<HashSet<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT memory_id FROM injection_log WHERE session_id = ?1 AND id > \
+             coalesce((SELECT max(after_id) FROM context_reset WHERE session_id = ?1), 0)",
+        )?;
+        let ids = stmt
+            .query_map([session_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
+    /// Forget what this context has seen (compaction, /clear): later hooks
+    /// may inject those memories again.
+    pub fn reset_context(&self, session_id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO context_reset (session_id, after_id) \
+             VALUES (?1, coalesce((SELECT max(id) FROM injection_log), 0))",
+            [session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Fold sessions whose last injection is older than `keep_days` into
+    /// `injection_summary` and delete their log rows and context resets.
+    /// Runs at most once a day (`housekeeping`); returns the rows deleted.
+    ///
+    /// Whole base sessions go, never part of one, so a session is counted
+    /// either in the summary or in the log. The session holding the newest
+    /// row always stays: row ids are not AUTOINCREMENT, and an emptied log
+    /// would hand out ids a surviving `context_reset.after_id` still hides.
+    pub fn prune_log(&self, now: f64, keep_days: f64) -> Result<usize> {
+        let done: Option<f64> = self
+            .conn
+            .query_row(
+                "SELECT done_at FROM housekeeping WHERE name = 'prune_log'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if done.is_some_and(|d| now - d < 1.0) {
+            return Ok(0);
+        }
+        let cutoff = now - keep_days;
+        let tx = self.conn.unchecked_transaction()?;
+        // Cheap test first: the oldest row by id.
+        let oldest: Option<f64> = tx
+            .query_row(
+                "SELECT julianday(at) FROM injection_log ORDER BY id LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut deleted = 0;
+        if oldest.is_some_and(|o| o < cutoff) {
+            tx.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS prune_base (base TEXT PRIMARY KEY); \
+                 DELETE FROM temp.prune_base; \
+                 CREATE TEMP TABLE IF NOT EXISTS prune_rows (id INTEGER PRIMARY KEY); \
+                 DELETE FROM temp.prune_rows;",
+            )?;
+            tx.execute(
+                &format!(
+                    "INSERT INTO temp.prune_base SELECT base FROM ( \
+                     SELECT {BASE_SESSION} AS base, max(julianday(at)) AS last \
+                     FROM injection_log GROUP BY base) \
+                     WHERE last < ?1 AND base != (SELECT {BASE_SESSION} FROM injection_log \
+                     WHERE id = (SELECT max(id) FROM injection_log))"
+                ),
+                [cutoff],
+            )?;
+            tx.execute_batch(&format!(
+                "INSERT INTO temp.prune_rows SELECT id FROM injection_log \
+                 WHERE {BASE_SESSION} IN (SELECT base FROM temp.prune_base); \
+                 INSERT INTO injection_summary (memory_id, injected, used_sessions, last_at) \
+                 SELECT memory_id, count(*), \
+                 count(DISTINCT CASE WHEN used = 1 THEN {BASE_SESSION} END), max(at) \
+                 FROM injection_log WHERE id IN (SELECT id FROM temp.prune_rows) \
+                 GROUP BY memory_id \
+                 ON CONFLICT (memory_id) DO UPDATE SET \
+                 injected = injected + excluded.injected, \
+                 used_sessions = used_sessions + excluded.used_sessions, \
+                 last_at = max(last_at, excluded.last_at); \
+                 DELETE FROM context_reset \
+                 WHERE {BASE_SESSION} IN (SELECT base FROM temp.prune_base);"
+            ))?;
+            deleted = tx.execute(
+                "DELETE FROM injection_log WHERE id IN (SELECT id FROM temp.prune_rows)",
+                [],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO housekeeping (name, done_at) VALUES ('prune_log', ?1) \
+             ON CONFLICT (name) DO UPDATE SET done_at = excluded.done_at",
+            [now],
+        )?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    pub fn injection_count(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT count(*) FROM injection_log", [], |r| r.get(0))?)
+    }
+
+    /// Store a pending suggestion. Returns `None` if the same text was
+    /// suggested before (pending, approved or rejected): a rejected lesson is
+    /// not suggested again.
+    pub fn insert_suggestion(
+        &self,
+        kind: Kind,
+        title: &str,
+        body: &str,
+        project: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<Option<i64>> {
+        let key = text_key(body);
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO suggestion (kind, title, body, project, session_id, text_key) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![kind, title, body, project, session_id, key],
+        )?;
+        Ok((n == 1).then(|| self.conn.last_insert_rowid()))
+    }
+
+    pub fn suggestion(&self, id: i64) -> Result<Option<Suggestion>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {SUGGESTION_COLS} FROM suggestion WHERE id = ?1"),
+                [id],
+                suggestion_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn suggestions(&self, status: SuggestionStatus) -> Result<Vec<Suggestion>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {SUGGESTION_COLS} FROM suggestion WHERE status = ?1 ORDER BY id"
+        ))?;
+        let out = stmt
+            .query_map([status], suggestion_from_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(out)
+    }
+
+    /// Reject a pending suggestion. Returns false if it was not pending.
+    pub fn reject_suggestion(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            &format!(
+                "UPDATE suggestion SET status = 'rejected', decided_at = {NOW_SQL} \
+                 WHERE id = ?1 AND status = 'pending'"
+            ),
+            [id],
+        )? == 1)
+    }
+
+    /// Count of memories that searches may return (not retired) in `scope`.
+    /// Count and average length (title + body, characters) of searchable
+    /// memories in `scope`, in one pass over the covering index.
+    pub fn searchable_stats(&self, scope: &Scope) -> Result<(i64, f64)> {
+        let mut params = Vec::new();
+        let sql = format!(
+            "SELECT count(*), coalesce(avg(m.size), 0) FROM memory m INDEXED BY memory_hot \
+             WHERE m.status != 'retired'{}",
+            scope_sql(scope, &mut params)
+        );
+        Ok(self.conn.query_row(&sql, params_from_iter(params), |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?)
+    }
+
+    pub fn searchable_count(&self, scope: &Scope) -> Result<i64> {
+        let mut params = Vec::new();
+        let sql = format!(
+            "SELECT count(*) FROM memory m INDEXED BY memory_hot WHERE m.status != 'retired'{}",
+            scope_sql(scope, &mut params)
+        );
+        Ok(self
+            .conn
+            .query_row(&sql, params_from_iter(params), |r| r.get(0))?)
+    }
+}
+
+/// Dedup key for suggestion text: lowercase words joined by single spaces.
+pub(crate) fn text_key(text: &str) -> String {
+    text.split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Insert a memory row and its anchors. Only [`crate::gate`] calls this.
+pub(crate) fn insert_memory(conn: &Connection, new: &NewMemory, origin: Origin) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO memory (kind, origin, title, body, project, source_key, aliases) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            new.kind,
+            origin,
+            new.title,
+            new.body,
+            new.project,
+            new.source_key,
+            join_aliases(&new.aliases)
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    insert_anchors(conn, id, &new.anchors)?;
+    Ok(id)
+}
+
+/// Record a link between memories (idempotent). Only [`crate::gate`] calls this.
+pub(crate) fn insert_link(conn: &Connection, from: i64, to: i64, relation: &str) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO link (from_id, to_id, relation) VALUES (?1, ?2, ?3)",
+        params![from, to, relation],
+    )?;
+    Ok(())
+}
+
+/// Copy `from`'s anchors to `to`, skipping ones `to` already has. Only
+/// [`crate::gate`] calls this.
+pub(crate) fn copy_anchors(conn: &Connection, from: i64, to: i64) -> Result<usize> {
+    Ok(conn.execute(
+        "INSERT INTO anchor (memory_id, kind, target, path, line_start, line_end, fingerprint, \
+         file_size, file_mtime, state, reason, checked_at, verified_at) \
+         SELECT ?2, kind, target, path, line_start, line_end, fingerprint, file_size, file_mtime, \
+         state, reason, checked_at, verified_at FROM anchor a WHERE a.memory_id = ?1 \
+         AND NOT EXISTS (SELECT 1 FROM anchor b WHERE b.memory_id = ?2 AND b.kind = a.kind \
+         AND b.target = a.target)",
+        params![from, to],
+    )?)
+}
+
+/// Replace a memory's aliases. Only [`crate::gate`] calls this.
+pub(crate) fn set_aliases(conn: &Connection, id: i64, aliases: &[String]) -> Result<bool> {
+    Ok(conn.execute(
+        &format!("UPDATE memory SET aliases = ?2, updated_at = {NOW_SQL} WHERE id = ?1"),
+        params![id, join_aliases(aliases)],
+    )? == 1)
+}
+
+/// Overwrite a memory's title, body and aliases (no merge), keeping
+/// everything else. Only [`crate::gate::scrub_stored`] calls this.
+pub(crate) fn replace_text(
+    conn: &Connection,
+    id: i64,
+    title: &str,
+    body: &str,
+    aliases: &[String],
+) -> Result<()> {
+    conn.execute(
+        &format!("UPDATE memory SET title = ?2, body = ?3, aliases = ?4, updated_at = {NOW_SQL} WHERE id = ?1"),
+        params![id, title, body, join_aliases(aliases)],
+    )?;
+    Ok(())
+}
+
+/// Replace a memory's content and anchors in place. Only [`crate::gate`] calls this.
+/// Aliases kept plus aliases added, without case-insensitive duplicates, at
+/// most `max`. Kept ones come first: a writer that re-derives aliases (an
+/// import) never drops one the user added.
+pub(crate) fn union_aliases(kept: &[String], added: &[String], max: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for a in kept.iter().chain(added) {
+        let a = a.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !a.is_empty() && !out.iter().any(|o| o.to_lowercase() == a.to_lowercase()) {
+            out.push(a);
+        }
+    }
+    out.truncate(max);
+    out
+}
+
+/// Update a memory written with a `source_key`. Aliases are added to the
+/// stored ones, never replace them.
+pub(crate) fn update_memory(conn: &Connection, id: i64, new: &NewMemory) -> Result<()> {
+    let stored: String = conn.query_row("SELECT aliases FROM memory WHERE id = ?1", [id], |r| {
+        r.get(0)
+    })?;
+    let aliases = union_aliases(
+        &split_aliases(&stored),
+        &new.aliases,
+        crate::gate::MAX_ALIASES,
+    );
+    conn.execute(
+        &format!(
+            "UPDATE memory SET kind = ?2, title = ?3, body = ?4, project = ?5, aliases = ?6, \
+             updated_at = {NOW_SQL} WHERE id = ?1"
+        ),
+        params![
+            id,
+            new.kind,
+            new.title,
+            new.body,
+            new.project,
+            join_aliases(&aliases)
+        ],
+    )?;
+    conn.execute("DELETE FROM anchor WHERE memory_id = ?1", [id])?;
+    insert_anchors(conn, id, &new.anchors)?;
+    Ok(())
+}
+
+fn insert_anchors(conn: &Connection, memory_id: i64, anchors: &[NewAnchor]) -> Result<()> {
+    let mut stmt = conn.prepare(&format!(
+        "INSERT INTO anchor (memory_id, kind, target, path, line_start, line_end, fingerprint, \
+         file_size, file_mtime, state, reason, checked_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, {NOW_SQL})"
+    ))?;
+    for a in anchors {
+        stmt.execute(params![
+            memory_id,
+            a.kind,
+            a.target,
+            a.path,
+            a.line_start,
+            a.line_end,
+            a.fingerprint,
+            a.file_size,
+            a.file_mtime,
+            a.state,
+            a.reason
+        ])?;
+    }
+    Ok(())
+}
+
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let current = current as usize;
+    anyhow::ensure!(
+        current <= MIGRATIONS.len(),
+        "database schema v{current} is newer than this muistio (knows v{}); upgrade muistio",
+        MIGRATIONS.len()
+    );
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(current) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)
+            .with_context(|| format!("migration v{} failed", i + 1))?;
+        tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+        tx.commit()?;
+    }
+    let rewrote = (current + 1..=MIGRATIONS.len()).any(|v| REWRITING.contains(&v));
+    if current > 0 && rewrote {
+        // Outside any transaction. Another connection (a hook) may hold the
+        // store; then the space is reused by later writes instead.
+        if let Err(e) = conn.execute_batch("VACUUM") {
+            crate::paths::log_line(&format!("vacuum after upgrade: {e}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrading_slims_memory_hot_and_frees_the_old_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for (i, sql) in MIGRATIONS.iter().take(9).enumerate() {
+                conn.execute_batch(sql).unwrap();
+                conn.pragma_update(None, "user_version", (i + 1) as i64)
+                    .unwrap();
+            }
+            let body = "lorem ipsum dolor sit amet ".repeat(40);
+            for i in 0..300 {
+                conn.execute(
+                    "INSERT INTO memory (kind, origin, title, body) VALUES ('fact', 'manual', ?1, ?2)",
+                    rusqlite::params![format!("Note {i}"), body],
+                )
+                .unwrap();
+            }
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), MIGRATIONS.len());
+        let conn = store.connection();
+        let free: i64 = conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(free, 0, "the upgrade leaves no free pages");
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_index_info('memory_hot')")
+            .unwrap();
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(cols.contains(&"size".to_string()), "{cols:?}");
+        assert!(!cols.contains(&"title".to_string()) && !cols.contains(&"aliases".to_string()));
+    }
+
+    #[test]
+    fn fresh_database_reaches_latest_schema() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.schema_version().unwrap(), MIGRATIONS.len());
+        assert!(store.doctor().unwrap().fts5);
+    }
+
+    #[test]
+    fn usage_counts_sessions_not_the_subagents_inside_them() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .connection()
+            .execute("INSERT INTO memory (kind, origin, title, body) VALUES ('rule', 'manual', 't', 'b')", [])
+            .unwrap();
+        for ctx in ["s1", "s1/agent-a", "s1/agent-b", "s2/agent-a"] {
+            store.log_injection(ctx, "PreToolUse", &[(1, 5)]).unwrap();
+            store.mark_used(ctx, &[1]).unwrap();
+        }
+        assert_eq!(store.usage_counts().unwrap().get(&1), Some(&2));
+    }
+
+    #[test]
+    fn pruning_the_log_keeps_every_figure_read_from_it() {
+        let store = Store::open_in_memory().unwrap();
+        let conn = store.connection();
+        for (title, status) in [("a", "active"), ("b", "suspect"), ("c", "active")] {
+            conn.execute(
+                "INSERT INTO memory (kind, origin, title, body, status) VALUES ('rule', 'manual', ?1, 'body text', ?2)",
+                params![title, status],
+            )
+            .unwrap();
+        }
+        let now = julian_now();
+        let log = |ctx: &str, id: i64, days_ago: f64, used: bool| {
+            store.log_injection(ctx, "PreToolUse", &[(id, 5)]).unwrap();
+            conn.execute(
+                "UPDATE injection_log SET at = strftime('%Y-%m-%dT%H:%M:%fZ', ?1), \
+                 used = ?2 WHERE id = (SELECT max(id) FROM injection_log)",
+                params![now - days_ago, used.then_some(1)],
+            )
+            .unwrap();
+        };
+        // Old sessions, one with a subagent; memory 2 is only in old ones.
+        log("old", 1, 200.0, true);
+        log("old/agent", 1, 199.0, true);
+        log("old/agent", 2, 199.0, false);
+        log("old2", 1, 150.0, false);
+        store.reset_context("old").unwrap();
+        // A session that straddles the cutoff stays whole.
+        log("straddle", 1, 120.0, true);
+        log("straddle", 3, 10.0, false);
+        log("new", 1, 1.0, true);
+        store.reset_context("new").unwrap();
+        log("new", 3, 0.5, false);
+        let figures = || {
+            let data = crate::view::data(&store).unwrap();
+            let mut panel: Vec<(i64, i64, i64, String)> = data["memories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| {
+                    (
+                        m["id"].as_i64().unwrap(),
+                        m["injected"].as_i64().unwrap(),
+                        m["used"].as_i64().unwrap(),
+                        m["last_injected"].as_str().unwrap_or("").to_string(),
+                    )
+                })
+                .collect();
+            panel.sort();
+            let doctor = crate::doctor::analyse(&store, now, 365.0).unwrap().retire;
+            (
+                store.usage_counts().unwrap(),
+                panel,
+                doctor,
+                store.injected_in_session("new").unwrap(),
+            )
+        };
+        // Memory 2 has been suspect for 400 days (a changed source) and was
+        // last injected in a session the prune folds away: doctor must
+        // still see that injection, or 2 becomes a retirement candidate.
+        conn.execute(
+            "INSERT INTO anchor (memory_id, kind, target, fingerprint, state, verified_at) \
+             VALUES (2, 'file_span', 'a.rs:1-2', 'x', 'changed', strftime('%Y-%m-%dT%H:%M:%fZ', ?1))",
+            [now - 400.0],
+        )
+        .unwrap();
+        let before = figures();
+        assert_eq!(before.0.get(&1), Some(&3), "old, straddle, new");
+        assert!(before.2.is_empty(), "{:?}", before.2);
+        assert_eq!(store.prune_log(now, 90.0).unwrap(), 4);
+        assert_eq!(store.injection_count().unwrap(), 4);
+        assert_eq!(figures(), before);
+        let resets: i64 = conn
+            .query_row("SELECT count(*) FROM context_reset", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(resets, 1, "the old session's reset goes with it");
+        // At most once a day: the straddling session is past a 5-day cutoff.
+        assert_eq!(store.prune_log(now + 0.5, 5.0).unwrap(), 0);
+        assert_eq!(store.prune_log(now + 1.5, 5.0).unwrap(), 2);
+        // The session with the newest row stays, however old.
+        assert_eq!(store.prune_log(now + 1000.0, 90.0).unwrap(), 0);
+        assert_eq!(store.injection_count().unwrap(), 2);
+        assert_eq!(figures().0, before.0);
+    }
+
+    #[test]
+    fn timeline_is_chronological_scoped_and_skips_retired() {
+        let store = Store::open_in_memory().unwrap();
+        let add = |title: &str, project: Option<&str>, at: &str| -> i64 {
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO memory (kind, origin, title, body, project, created_at) \
+                     VALUES ('fact', 'manual', ?1, 'b', ?2, ?3)",
+                    params![title, project, at],
+                )
+                .unwrap();
+            store.connection().last_insert_rowid()
+        };
+        // Inserted out of order: the timeline follows created_at, then id.
+        let c = add("c", None, "2026-12-03");
+        let a = add("a", Some("/p"), "2026-12-01");
+        let b = add("b", None, "2026-12-02");
+        let other = add("other project", Some("/q"), "2026-12-02");
+        let gone = add("retired", None, "2026-12-02");
+        let d = add("d", None, "2026-12-03");
+        store.retire(gone, None).unwrap();
+        let scope = Scope::Project("/p".into());
+        assert_eq!(store.timeline(b, &scope, 5, 5).unwrap(), vec![a, b, c, d]);
+        assert_eq!(store.timeline(c, &scope, 1, 1).unwrap(), vec![b, c, d]);
+        assert_eq!(store.timeline(b, &Scope::All, 9, 0).unwrap(), vec![a, b]);
+        assert!(
+            store
+                .timeline(b, &Scope::All, 0, 9)
+                .unwrap()
+                .contains(&other)
+        );
+        assert_eq!(
+            store.timeline(999, &scope, 3, 3).unwrap(),
+            Vec::<i64>::new()
+        );
+    }
+
+    #[test]
+    fn reopening_does_not_rerun_migrations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        Store::open(&path).unwrap();
+        let again = Store::open(&path).unwrap();
+        assert_eq!(again.schema_version().unwrap(), MIGRATIONS.len());
+    }
+
+    #[test]
+    fn origin_rejects_unknown_values() {
+        let store = Store::open_in_memory().unwrap();
+        let bad = store.connection().execute(
+            "INSERT INTO memory (kind, origin, title, body) VALUES ('fact', 'scraped', 't', 'b')",
+            [],
+        );
+        assert!(
+            bad.is_err(),
+            "only manual / approved_suggestion / auto are allowed"
+        );
+    }
+
+    #[test]
+    fn full_text_search_finds_memories_and_folds_diacritics() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO memory (kind, origin, title, body) VALUES ('rule', 'manual', 'Päiväsulku', 'Yksi Z-raportti per kauppapäivä')",
+                [],
+            )
+            .unwrap();
+        let hits: i64 = store
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM memory_fts WHERE memory_fts MATCH 'paivasulku'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 1);
+    }
+
+    #[test]
+    fn upgrading_to_v10_indexes_existing_chinese_notes_in_pairs() {
+        let conn = Connection::open_in_memory().unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(9).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO memory (kind, origin, title, body) VALUES \
+             ('rule', 'manual', '数据库迁移必须向后兼容', 'Päiväsulku'), \
+             ('rule', 'manual', 'Freight VAT', 'standard rate')",
+            [],
+        )
+        .unwrap();
+        let count = |s: &Store, q: &str| -> i64 {
+            s.connection()
+                .query_row(
+                    "SELECT count(*) FROM memory_fts WHERE memory_fts MATCH ?1",
+                    [q],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let store = Store::from_connection(conn).unwrap();
+        assert_eq!(store.schema_version().unwrap(), MIGRATIONS.len());
+        assert_eq!(count(&store, "\"数据\" AND \"据库\""), 1);
+        // The old whole-sentence token is gone, not left beside the pairs.
+        assert_eq!(count(&store, "\"数据库迁移必须向后兼容\""), 0);
+        assert_eq!(count(&store, "paivasulku"), 1);
+        assert_eq!(count(&store, "standard"), 1);
+        // v11 weighs the existing Chinese title's length and leaves the rest.
+        let sizes: Vec<i64> = {
+            let mut stmt = store
+                .connection()
+                .prepare("SELECT size FROM memory ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(sizes, [39 + 10, 11 + 13]);
+        // New and edited notes are weighed by the triggers.
+        let size_of = |id: i64| -> i64 {
+            store
+                .connection()
+                .query_row("SELECT size FROM memory WHERE id = ?1", [id], |r| r.get(0))
+                .unwrap()
+        };
+        store
+            .connection()
+            .execute(
+                "INSERT INTO memory (kind, origin, title, body) VALUES ('rule', 'manual', '数据', 'データ')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(size_of(3), 7 + 5);
+        store
+            .connection()
+            .execute("UPDATE memory SET body = '迁移' WHERE id = 2", [])
+            .unwrap();
+        assert_eq!(size_of(2), 11 + 7);
+        store
+            .connection()
+            .execute(
+                "INSERT INTO memory_fts(memory_fts) VALUES ('integrity-check')",
+                [],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn upgrading_from_v2_keeps_full_text_search_working() {
+        let conn = Connection::open_in_memory().unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(2).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO memory (kind, origin, title, body) VALUES ('rule', 'manual', 'Freight VAT', 'standard rate')",
+            [],
+        )
+        .unwrap();
+        let store = Store::from_connection(conn).unwrap();
+        assert_eq!(store.schema_version().unwrap(), MIGRATIONS.len());
+        let hits: i64 = store
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM memory_fts WHERE memory_fts MATCH 'standard'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 1, "the rebuilt index still has the old rows");
+        assert!(store.get(1).unwrap().unwrap().aliases.is_empty());
+        let size = |s: &Store| -> i64 {
+            s.connection()
+                .query_row(
+                    "SELECT size FROM memory INDEXED BY memory_hot WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            size(&store),
+            "Freight VAT".len() as i64 + "standard rate".len() as i64
+        );
+        store
+            .connection()
+            .execute("UPDATE memory SET body = 'x' WHERE id = 1", [])
+            .unwrap();
+        assert_eq!(
+            size(&store),
+            "Freight VAT".len() as i64 + 1,
+            "kept current on update"
+        );
+    }
+
+    #[test]
+    fn hook_connections_leave_the_wal_for_the_next_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        Store::open(&path).unwrap();
+        {
+            let store = Store::open_for_hook(&path).unwrap();
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO memory (kind, origin, title, body) VALUES ('fact', 'manual', 't', 'b')",
+                    [],
+                )
+                .unwrap();
+        }
+        let wal = dir.path().join("m.db-wal");
+        assert!(
+            std::fs::metadata(&wal).unwrap().len() > 0,
+            "not checkpointed on close"
+        );
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.searchable_count(&Scope::All).unwrap(),
+            1,
+            "committed data is read"
+        );
+        drop(store);
+        assert_eq!(
+            std::fs::metadata(&wal).unwrap().len(),
+            0,
+            "a normal close checkpoints"
+        );
+    }
+
+    #[test]
+    fn refuses_a_database_from_a_newer_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", 999).unwrap();
+        }
+        let err = Store::open(&path).err().expect("must refuse").to_string();
+        assert!(err.contains("newer"), "{err}");
+    }
+}

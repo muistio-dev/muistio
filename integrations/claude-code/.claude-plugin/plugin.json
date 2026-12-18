@@ -1,0 +1,7 @@
+{
+  "name": "muistio",
+  "version": "0.1.0",
+  "description": "Anchored, budgeted memory for Claude Code: notes that know when their source changed.",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/Ozdemir-Ates/muistio"
+}

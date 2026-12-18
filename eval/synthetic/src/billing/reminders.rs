@@ -1,0 +1,2 @@
+pub const FIRST_REMINDER_DAYS: u32 = 7;
+pub const SECOND_REMINDER_DAYS: u32 = 21;

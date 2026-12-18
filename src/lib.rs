@@ -1,0 +1,33 @@
+//! Muistio: anchored, budgeted memory for Claude Code.
+//!
+//! A memory is written only on purpose (an explicit `remember`, or a lesson the
+//! user approved), is anchored to the source it was learned from, and is
+//! injected into context only within a fixed token budget.
+
+pub mod agents;
+pub mod anchor;
+pub mod budget;
+pub mod cjk;
+pub mod claude_mem;
+pub mod cli;
+pub mod commands;
+pub mod doctor;
+pub mod eval;
+pub mod gate;
+pub mod hook;
+pub mod import;
+pub mod inject;
+pub mod lexicon;
+pub mod mcp;
+pub mod model;
+pub mod paths;
+pub mod redact;
+pub mod search;
+pub mod serve;
+pub mod statusline;
+pub mod store;
+pub mod sync;
+pub mod transfer;
+pub mod verify;
+pub mod view;
+pub mod worklog;

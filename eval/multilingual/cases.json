@@ -1,0 +1,437 @@
+{
+ "description": "Synthetic multilingual eval set: notes of a fictional company in German, French, Spanish, Portuguese, Italian, Russian, Chinese, Japanese and English, asked about in the same and in other languages, over the synthetic set's notes as background. Note file names are neutral (de-note-1) so a file name cannot match a prompt. Every case is hand-written; nothing here comes from a real memory directory.",
+ "corpus": "corpus",
+ "background": [
+  "../synthetic/corpus"
+ ],
+ "k": 5,
+ "thresholds": {
+  "min_recall": 0.85,
+  "min_precision": 0.24,
+  "max_forbidden": 0,
+  "max_silent_failures": 0
+ },
+ "cases": [
+  {
+   "id": "de-migration",
+   "hook": "UserPromptSubmit",
+   "prompt": "Wie schreibe ich eine Datenbankmigration?",
+   "expect": [
+    "de-note-1"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "de-invoice-number",
+   "hook": "UserPromptSubmit",
+   "prompt": "Darf eine Rechnungsnummer wiederverwendet werden?",
+   "expect": [
+    "de-note-2"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "fr-password",
+   "hook": "UserPromptSubmit",
+   "prompt": "Peut-on écrire un mot de passe dans les journaux ?",
+   "expect": [
+    "fr-note-3"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "fr-deploy",
+   "hook": "UserPromptSubmit",
+   "prompt": "Peut-on faire un déploiement en production vendredi ?",
+   "expect": [
+    "fr-note-1"
+   ],
+   "forbid": [
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "es-vat",
+   "hook": "UserPromptSubmit",
+   "prompt": "¿Cómo se calcula el IVA de una factura?",
+   "expect": [
+    "es-note-2"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "es-shifts",
+   "hook": "UserPromptSubmit",
+   "prompt": "¿Cuándo se publica el horario de turnos?",
+   "expect": [
+    "es-note-3"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "pt-card",
+   "hook": "UserPromptSubmit",
+   "prompt": "Como confirmar um pagamento com cartão?",
+   "expect": [
+    "pt-note-2"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "it-date",
+   "hook": "UserPromptSubmit",
+   "prompt": "Quale formato della data mostriamo?",
+   "expect": [
+    "it-note-2"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "ru-passwords",
+   "hook": "UserPromptSubmit",
+   "prompt": "Как хранить пароли пользователей?",
+   "expect": [
+    "ru-note-3"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "ru-route",
+   "hook": "UserPromptSubmit",
+   "prompt": "Сколько длится оптимизация маршрута?",
+   "expect": [
+    "ru-note-1"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "zh-migration",
+   "hook": "UserPromptSubmit",
+   "prompt": "数据库迁移怎么写？",
+   "expect": [
+    "zh-note-3"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "zh-invoice",
+   "hook": "UserPromptSubmit",
+   "prompt": "发票编号可以重复使用吗？",
+   "expect": [
+    "zh-note-1"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "ja-backup",
+   "hook": "UserPromptSubmit",
+   "prompt": "バックアップはいつ実行しますか",
+   "expect": [
+    "ja-note-1"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "ja-tax",
+   "hook": "UserPromptSubmit",
+   "prompt": "請求書の税額の計算方法は？",
+   "expect": [
+    "ja-note-3"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "x-en-de-backup",
+   "hook": "UserPromptSubmit",
+   "prompt": "When does the database backup run?",
+   "expect": [
+    "de-note-3"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "x-en-fr-password",
+   "hook": "UserPromptSubmit",
+   "prompt": "Can passwords appear in the logs?",
+   "expect": [
+    "fr-note-3"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "x-en-es-vat",
+   "hook": "UserPromptSubmit",
+   "prompt": "How is VAT calculated on an invoice?",
+   "expect": [
+    "es-note-2"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "x-en-pt-stock",
+   "hook": "UserPromptSubmit",
+   "prompt": "When is the stock count done?",
+   "expect": [
+    "pt-note-1"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "x-en-ru-route",
+   "hook": "UserPromptSubmit",
+   "prompt": "When does route optimization stop?",
+   "expect": [
+    "ru-note-1"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "x-en-zh-offline",
+   "hook": "UserPromptSubmit",
+   "prompt": "Must the driver app work offline?",
+   "expect": [
+    "zh-note-2"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "x-en-ja-error",
+   "hook": "UserPromptSubmit",
+   "prompt": "In which language do we show error messages?",
+   "expect": [
+    "ja-note-2"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "x-de-en-reminder",
+   "hook": "UserPromptSubmit",
+   "prompt": "Wann geht die Mahnung für eine Rechnung raus?",
+   "expect": [
+    "en-note-2"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "x-ru-en-reminder",
+   "hook": "UserPromptSubmit",
+   "prompt": "Когда отправляется напоминание о счёте?",
+   "expect": [
+    "en-note-2"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "x-zh-fr-deploy",
+   "hook": "UserPromptSubmit",
+   "prompt": "周五可以部署到生产环境吗？",
+   "expect": [
+    "fr-note-1"
+   ],
+   "forbid": [
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "x-es-it-errors",
+   "hook": "UserPromptSubmit",
+   "prompt": "¿Se traducen los códigos de error?",
+   "expect": [
+    "it-note-1"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "x-fr-es-address",
+   "hook": "UserPromptSubmit",
+   "prompt": "Peut-on changer l'adresse du client ?",
+   "expect": [
+    "es-note-1"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "x-it-ru-vacation",
+   "hook": "UserPromptSubmit",
+   "prompt": "Quando si chiedono le ferie?",
+   "expect": [
+    "ru-note-2"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "x-ja-de-migration",
+   "hook": "UserPromptSubmit",
+   "prompt": "データベースの移行のルールは？",
+   "expect": [
+    "de-note-1"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "x-ja-ru-passwords",
+   "hook": "UserPromptSubmit",
+   "prompt": "パスワードの保存方法は？",
+   "expect": [
+    "ru-note-3"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "x-ja-de-backup",
+   "hook": "UserPromptSubmit",
+   "prompt": "データベースのバックアップはいつ？",
+   "expect": [
+    "ja-note-1",
+    "de-note-3"
+   ],
+   "forbid": [
+    "en-note-1",
+    "en-note-3"
+   ]
+  },
+  {
+   "id": "x-fi-de-compound",
+   "hook": "UserPromptSubmit",
+   "prompt": "Miten tietokantamigraatio kirjoitetaan?",
+   "expect": [
+    "de-note-1",
+    "migrations-backward-compatible"
+   ]
+  },
+  {
+   "id": "x-en-de-compound",
+   "hook": "UserPromptSubmit",
+   "prompt": "Rules for a database migration?",
+   "expect": [
+    "de-note-1",
+    "migrations-backward-compatible"
+   ]
+  },
+  {
+   "id": "x-de-en-compound",
+   "hook": "UserPromptSubmit",
+   "prompt": "Was gilt für eine Rechnungserinnerung?",
+   "expect": [
+    "en-note-2"
+   ]
+  },
+  {
+   "id": "s-de",
+   "hook": "UserPromptSubmit",
+   "prompt": "Danke, sieht gut aus!",
+   "silent": true
+  },
+  {
+   "id": "s-fr",
+   "hook": "UserPromptSubmit",
+   "prompt": "Merci beaucoup, c'est parfait",
+   "silent": true
+  },
+  {
+   "id": "s-zh",
+   "hook": "UserPromptSubmit",
+   "prompt": "谢谢，很好",
+   "silent": true
+  },
+  {
+   "id": "s-ru",
+   "hook": "UserPromptSubmit",
+   "prompt": "Спасибо, всё отлично",
+   "silent": true
+  },
+  {
+   "id": "s-es",
+   "hook": "UserPromptSubmit",
+   "prompt": "Gracias, perfecto",
+   "silent": true
+  },
+  {
+   "id": "s-ja",
+   "hook": "UserPromptSubmit",
+   "prompt": "ありがとうございます",
+   "silent": true
+  }
+ ]
+}

@@ -1,0 +1,217 @@
+use std::io::Write;
+use std::path::{Component, Path, PathBuf, Prefix};
+
+use anyhow::{Context, Result};
+
+/// Where the database lives: an explicit `--db`, then `$MUISTIO_DB`, then
+/// `~/.muistio/muistio.db`.
+pub fn database_path(explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return Ok(path.to_path_buf());
+    }
+    if let Some(path) = std::env::var_os("MUISTIO_DB").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(path));
+    }
+    let home = std::env::home_dir().context("cannot find the home directory; pass --db")?;
+    Ok(home.join(".muistio").join("muistio.db"))
+}
+
+/// Where hooks log their internal errors: `$MUISTIO_LOG`, then
+/// `~/.muistio/muistio.log`.
+pub fn log_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("MUISTIO_LOG").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    std::env::home_dir().map(|h| h.join(".muistio").join("muistio.log"))
+}
+
+/// Append one line to the log. Never fails: logging must not break a hook.
+pub fn log_line(message: &str) {
+    let Some(path) = log_path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let one_line = message.replace(['\r', '\n'], " | ");
+        let _ = writeln!(f, "{secs} {one_line}");
+    }
+}
+
+/// Turn a path into the key Muistio stores and compares: absolute (relative
+/// paths are joined to `cwd`), `.` and `..` resolved lexically, forward
+/// slashes, and lowercased on Windows where the file system ignores case.
+/// Symlinks are not resolved: that would cost a system call per anchor.
+pub fn normalize_path(path: &Path, cwd: &Path) -> String {
+    let joined;
+    let abs = if path.is_absolute() {
+        path
+    } else {
+        joined = cwd.join(path);
+        &joined
+    };
+    let mut prefix = String::new();
+    let mut rooted = false;
+    let mut parts: Vec<String> = Vec::new();
+    for c in abs.components() {
+        match c {
+            Component::Prefix(p) => {
+                prefix = match p.kind() {
+                    Prefix::Disk(d) | Prefix::VerbatimDisk(d) => format!("{}:", d as char),
+                    _ => p.as_os_str().to_string_lossy().replace('\\', "/"),
+                }
+            }
+            Component::RootDir => rooted = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+        }
+    }
+    let mut out = prefix;
+    if rooted {
+        out.push('/');
+    }
+    out.push_str(&parts.join("/"));
+    if cfg!(windows) {
+        out = out.to_lowercase();
+    }
+    out
+}
+
+/// The project a directory belongs to: the nearest ancestor holding `.git`,
+/// else the directory itself. Returned as a normalized path.
+///
+/// A linked worktree (`git worktree add`) belongs to its main repository:
+/// it is the same project checked out a second time, so it shares that
+/// project's memories. `MUISTIO_ISOLATE_WORKTREES=1` keeps each worktree a
+/// project of its own. Submodules stay projects of their own either way.
+pub fn detect_project(cwd: &Path) -> String {
+    let isolate = std::env::var("MUISTIO_ISOLATE_WORKTREES").is_ok_and(|v| v == "1");
+    for dir in cwd.ancestors() {
+        if dir.join(".git").exists() {
+            if !isolate && let Some(main) = main_worktree(dir) {
+                return normalize_path(&main, cwd);
+            }
+            return normalize_path(dir, cwd);
+        }
+    }
+    normalize_path(cwd, cwd)
+}
+
+/// For a linked worktree at `dir` (whose `.git` is a file pointing into
+/// `<main>/.git/worktrees/<name>`), the main repository's root. `None` for
+/// a main checkout, a submodule (its git dir has no `commondir`) or a bare
+/// main repository.
+pub fn main_worktree(dir: &Path) -> Option<PathBuf> {
+    let dot_git = dir.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
+    let gitdir = dir.join(gitdir);
+    let common = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
+    let common = gitdir.join(common.trim());
+    let common = std::fs::canonicalize(&common).unwrap_or(common);
+    if common.file_name()? != ".git" {
+        return None;
+    }
+    let root = common.parent()?.to_path_buf();
+    Some(root)
+}
+
+/// The git repository root containing `path` (a file or directory), if any.
+pub fn git_root(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .find(|d| d.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_resolves_relative_and_dots() {
+        let cwd = Path::new(if cfg!(windows) {
+            r"C:\Work\Repo"
+        } else {
+            "/work/repo"
+        });
+        let got = normalize_path(Path::new("src/../src/./lib.rs"), cwd);
+        let want = if cfg!(windows) {
+            "c:/work/repo/src/lib.rs"
+        } else {
+            "/work/repo/src/lib.rs"
+        };
+        assert_eq!(got, want);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_folds_case_and_backslashes_on_windows() {
+        let cwd = Path::new(r"C:\x");
+        assert_eq!(
+            normalize_path(Path::new(r"D:\Repo\SRC\Main.rs"), cwd),
+            "d:/repo/src/main.rs"
+        );
+        assert_eq!(
+            normalize_path(Path::new(r"\\?\D:\Repo\a.rs"), cwd),
+            "d:/repo/a.rs"
+        );
+    }
+
+    #[test]
+    fn a_linked_worktree_is_its_main_repositorys_project_but_a_submodule_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("app");
+        let wt_git = main.join(".git").join("worktrees").join("feature");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        let wt = dir.path().join("app-feature");
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+        // A submodule: its git dir lives in the parent's .git/modules, no commondir.
+        let sub_git = main.join(".git").join("modules").join("lib");
+        std::fs::create_dir_all(&sub_git).unwrap();
+        let sub = main.join("lib");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(".git"), "gitdir: ../.git/modules/lib\n").unwrap();
+
+        // A worktree of a bare repository: there is no main checkout to join.
+        let bare_wt_git = dir.path().join("repo.git").join("worktrees").join("w");
+        std::fs::create_dir_all(&bare_wt_git).unwrap();
+        std::fs::write(bare_wt_git.join("commondir"), "../..\n").unwrap();
+        let bare_wt = dir.path().join("w");
+        std::fs::create_dir_all(&bare_wt).unwrap();
+        std::fs::write(
+            bare_wt.join(".git"),
+            format!("gitdir: {}\n", bare_wt_git.display()),
+        )
+        .unwrap();
+
+        let src = wt.join("src");
+        assert_eq!(detect_project(&src), normalize_path(&main, &src));
+        assert_eq!(detect_project(&bare_wt), normalize_path(&bare_wt, &bare_wt));
+        assert_eq!(detect_project(&sub), normalize_path(&sub, &sub));
+        assert_eq!(detect_project(&main), normalize_path(&main, &main));
+    }
+
+    #[test]
+    fn detect_project_finds_the_git_root() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        let sub = dir.path().join("a").join("b");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(detect_project(&sub), normalize_path(dir.path(), &sub));
+    }
+}

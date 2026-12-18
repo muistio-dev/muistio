@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "muistio": {
+      "command": "muistio",
+      "args": ["mcp"]
+    }
+  }
+}

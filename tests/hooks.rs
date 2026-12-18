@@ -1,0 +1,342 @@
+//! `muistio hook <Event>` as Claude Code runs it: JSON on stdin, JSON (or
+//! nothing) on stdout, always exit 0.
+
+use std::path::{Path, PathBuf};
+
+use assert_cmd::Command;
+use serde_json::{Value, json};
+
+struct Env {
+    dir: tempfile::TempDir,
+    db: PathBuf,
+    log: PathBuf,
+    project: PathBuf,
+}
+
+impl Env {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        Env {
+            db: dir.path().join("m.db"),
+            log: dir.path().join("muistio.log"),
+            project,
+            dir,
+        }
+    }
+
+    fn cmd(&self) -> Command {
+        let mut cmd = Command::cargo_bin("muistio").unwrap();
+        cmd.arg("--db").arg(&self.db);
+        cmd.env("MUISTIO_LOG", &self.log);
+        cmd.current_dir(&self.project);
+        for v in ["SESSIONSTART", "USERPROMPTSUBMIT", "PRETOOLUSE"] {
+            cmd.env_remove(format!("MUISTIO_BUDGET_{v}"));
+            cmd.env_remove(format!("MUISTIO_THRESHOLD_{v}"));
+        }
+        cmd
+    }
+
+    fn remember(&self, args: &[&str]) -> i64 {
+        let out = self.cmd().arg("remember").args(args).assert().success();
+        let text = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+        text.trim()
+            .strip_prefix("remembered #")
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    /// Run a hook; assert exit 0; return stdout.
+    fn hook_raw(&self, event: &str, stdin: &str) -> String {
+        let out = self
+            .cmd()
+            .args(["hook", event])
+            .write_stdin(stdin.to_string())
+            .assert()
+            .code(0);
+        String::from_utf8(out.get_output().stdout.clone()).unwrap()
+    }
+
+    fn hook(&self, event: &str, input: Value) -> Option<Value> {
+        let out = self.hook_raw(event, &input.to_string());
+        (!out.trim().is_empty()).then(|| serde_json::from_str(&out).expect("stdout is JSON"))
+    }
+
+    fn input(&self, event: &str, session: &str, extra: Value) -> Value {
+        let mut v = json!({
+            "session_id": session,
+            "transcript_path": "/tmp/t.jsonl",
+            "cwd": self.project.to_string_lossy(),
+            "permission_mode": "default",
+            "hook_event_name": event,
+        });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    }
+
+    fn log_text(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+}
+
+fn context_of(out: &Value, event: &str) -> String {
+    assert_eq!(out["hookSpecificOutput"]["hookEventName"], event, "{out}");
+    out["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn session_start_is_silent_on_an_empty_database() {
+    let env = Env::new();
+    let input = env.input("SessionStart", "s", json!({"source": "startup"}));
+    assert_eq!(env.hook("SessionStart", input), None);
+    assert_eq!(env.log_text(), "", "no error was logged");
+}
+
+#[test]
+fn session_start_injects_project_and_global_rules() {
+    let env = Env::new();
+    let id = env.remember(&["-k", "rule", "-t", "Deploy to beta before prod"]);
+    let global = env.remember(&["-k", "rule", "-t", "Dates are dd.MM.yyyy", "--global"]);
+    let input = env.input(
+        "SessionStart",
+        "s",
+        json!({"source": "startup", "model": "x"}),
+    );
+    let out = env.hook("SessionStart", input).expect("context");
+    let ctx = context_of(&out, "SessionStart");
+    assert!(
+        ctx.contains(&format!("[rule #{id}] Deploy to beta before prod")),
+        "{ctx}"
+    );
+    assert!(ctx.contains(&format!("#{global}]")), "{ctx}");
+}
+
+#[test]
+fn prompt_injects_only_what_is_relevant() {
+    let env = Env::new();
+    for i in 0..10 {
+        env.remember(&["-k", "fact", "-t", &format!("kitchen printer note {i}")]);
+    }
+    let id = env.remember(&[
+        "-k",
+        "rule",
+        "-t",
+        "Invoice numbers are never reused",
+        "-b",
+        "Finnish invoice series must be continuous.",
+    ]);
+    let irrelevant = env.input(
+        "UserPromptSubmit",
+        "s",
+        json!({"prompt": "rename the logo file"}),
+    );
+    assert_eq!(env.hook("UserPromptSubmit", irrelevant), None);
+
+    let relevant = env.input(
+        "UserPromptSubmit",
+        "s",
+        json!({"prompt": "Can an invoice number be reused after a credit note?"}),
+    );
+    let out = env
+        .hook("UserPromptSubmit", relevant.clone())
+        .expect("context");
+    let ctx = context_of(&out, "UserPromptSubmit");
+    assert!(ctx.contains(&format!("#{id}]")), "{ctx}");
+    assert!(!ctx.contains("kitchen"), "{ctx}");
+    // Same session, same memory: not injected twice.
+    assert_eq!(env.hook("UserPromptSubmit", relevant), None);
+}
+
+#[test]
+fn pre_tool_use_speaks_only_about_anchored_files() {
+    let env = Env::new();
+    let file = env.project.join("rates.rs");
+    std::fs::write(&file, "pub const REDUCED: u32 = 1350;\n").unwrap();
+    let id = env.remember(&[
+        "-k",
+        "fact",
+        "-t",
+        "Reduced VAT is 13.5",
+        "-a",
+        "rates.rs:1",
+    ]);
+
+    let bash = env.input(
+        "PreToolUse",
+        "s",
+        json!({"tool_name": "Bash", "tool_input": {"command": "cat rates.rs"}, "tool_use_id": "t1"}),
+    );
+    assert_eq!(env.hook("PreToolUse", bash), None);
+
+    let other = env.input(
+        "PreToolUse",
+        "s",
+        json!({"tool_name": "Read", "tool_input": {"file_path": env.project.join("main.rs")}}),
+    );
+    assert_eq!(env.hook("PreToolUse", other), None);
+
+    std::fs::write(&file, "pub const REDUCED: u32 = 1400;\n").unwrap();
+    let edit = env.input(
+        "PreToolUse",
+        "s",
+        json!({"tool_name": "Edit", "tool_input": {"file_path": file, "old_string": "a", "new_string": "b"}}),
+    );
+    let out = env.hook("PreToolUse", edit).expect("context");
+    let ctx = context_of(&out, "PreToolUse");
+    assert!(ctx.contains(&format!("fact #{id}, SUSPECT")), "{ctx}");
+    assert!(
+        out.get("hookSpecificOutput")
+            .unwrap()
+            .get("permissionDecision")
+            .is_none()
+    );
+}
+
+#[test]
+fn stop_suggests_lessons_and_only_approval_writes_them() {
+    let env = Env::new();
+    let msg = "Fixed it.\n\nLesson: run `prisma generate` after changing an enum.\n";
+    let input = env.input(
+        "Stop",
+        "s",
+        json!({"stop_hook_active": false, "last_assistant_message": msg}),
+    );
+    let out = env
+        .hook("Stop", input.clone())
+        .expect("a suggestion message");
+    assert!(out.get("decision").is_none(), "never blocks stopping");
+    let message = out["systemMessage"].as_str().unwrap();
+    assert!(message.contains("muistio approve 1"), "{message}");
+
+    // Nothing was written yet.
+    let doctor = env.cmd().arg("doctor").assert().success();
+    let text = String::from_utf8(doctor.get_output().stdout.clone()).unwrap();
+    assert!(text.contains("memories : 0"), "{text}");
+    // The same lesson is not suggested twice.
+    assert_eq!(env.hook("Stop", input), None);
+
+    let pending = env.cmd().arg("suggestions").assert().success();
+    let text = String::from_utf8(pending.get_output().stdout.clone()).unwrap();
+    assert!(text.contains("prisma generate"), "{text}");
+
+    env.cmd().args(["approve", "1"]).assert().success();
+    let shown = env.cmd().args(["show", "1"]).assert().success();
+    let text = String::from_utf8(shown.get_output().stdout.clone()).unwrap();
+    assert!(text.contains("origin  : approved_suggestion"), "{text}");
+    env.cmd().args(["approve", "1"]).assert().failure();
+}
+
+#[test]
+fn stop_does_nothing_when_already_continuing() {
+    let env = Env::new();
+    let input = env.input(
+        "Stop",
+        "s",
+        json!({"stop_hook_active": true, "last_assistant_message": "Lesson: something long enough"}),
+    );
+    assert_eq!(env.hook("Stop", input), None);
+}
+
+#[test]
+fn corrupt_stdin_exits_zero_silently_and_logs() {
+    let env = Env::new();
+    for garbage in ["", "{not json", "[1,2,3]", "\u{0}\u{1}binary"] {
+        assert_eq!(env.hook_raw("SessionStart", garbage), "");
+    }
+    let log = env.log_text();
+    assert!(log.contains("hook SessionStart failed"), "{log}");
+}
+
+#[test]
+fn unknown_events_are_ignored() {
+    let env = Env::new();
+    let input = env.input("Notification", "s", json!({"message": "hi"}));
+    assert_eq!(env.hook("Notification", input), None);
+    assert_eq!(env.log_text(), "");
+}
+
+#[test]
+fn missing_database_directory_is_created() {
+    let env = Env::new();
+    let db = env.dir.path().join("a").join("b").join("m.db");
+    let input = env.input("SessionStart", "s", json!({"source": "startup"}));
+    Command::cargo_bin("muistio")
+        .unwrap()
+        .arg("--db")
+        .arg(&db)
+        .env("MUISTIO_LOG", &env.log)
+        .args(["hook", "SessionStart"])
+        .write_stdin(input.to_string())
+        .assert()
+        .code(0)
+        .stdout("");
+    assert!(db.exists());
+}
+
+#[test]
+fn unusable_database_path_exits_zero_and_logs() {
+    let env = Env::new();
+    // A regular file where the database directory should be.
+    let blocker = env.dir.path().join("blocker");
+    std::fs::write(&blocker, "x").unwrap();
+    let db = blocker.join("m.db");
+    let input = env.input("SessionStart", "s", json!({"source": "startup"}));
+    Command::cargo_bin("muistio")
+        .unwrap()
+        .arg("--db")
+        .arg(&db)
+        .env("MUISTIO_LOG", &env.log)
+        .args(["hook", "SessionStart"])
+        .write_stdin(input.to_string())
+        .assert()
+        .code(0)
+        .stdout("");
+    assert!(env.log_text().contains("failed"), "{}", env.log_text());
+}
+
+#[test]
+fn newer_schema_exits_zero_and_logs() {
+    let env = Env::new();
+    env.remember(&["-k", "rule", "-t", "something"]);
+    let conn = rusqlite::Connection::open(&env.db).unwrap();
+    conn.pragma_update(None, "user_version", 999).unwrap();
+    drop(conn);
+    let input = env.input("SessionStart", "s", json!({"source": "startup"}));
+    assert_eq!(env.hook("SessionStart", input), None);
+    assert!(env.log_text().contains("newer"), "{}", env.log_text());
+}
+
+#[test]
+fn budget_zero_turns_a_hook_off() {
+    let env = Env::new();
+    env.remember(&["-k", "rule", "-t", "Deploy to beta before prod"]);
+    let input = env.input("SessionStart", "s", json!({"source": "startup"}));
+    let out = env
+        .cmd()
+        .env("MUISTIO_BUDGET_SESSIONSTART", "0")
+        .args(["hook", "SessionStart"])
+        .write_stdin(input.to_string())
+        .assert()
+        .code(0);
+    assert!(out.get_output().stdout.is_empty());
+}
+
+#[test]
+fn sample_plugin_hooks_file_matches_the_events_we_handle() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("integrations/claude-code/hooks/hooks.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for event in ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"] {
+        let cmd = v["hooks"][event][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert_eq!(cmd, format!("muistio hook {event}"));
+    }
+}
