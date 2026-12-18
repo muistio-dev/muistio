@@ -641,6 +641,8 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<ExitCode> {
         Command::Serve { port, open } => {
             let mut panel = crate::serve::Panel::bind(&db_path, port)?;
             let url = panel.url();
+            // Lets the session-start hook show the link; removed on exit.
+            let _published = panel.publish(&db_path)?;
             writeln!(out, "Muistio panel: {url}")?;
             out.flush()?;
             // Past the address, output is a courtesy: whoever started the

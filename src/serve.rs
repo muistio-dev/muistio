@@ -27,6 +27,13 @@
 //!
 //! It serves one request at a time and closes every connection: it is a
 //! page for one person on one machine, not a web server.
+//!
+//! While it runs, its address (token included) is kept in
+//! `<store>.serve`, readable by its owner only, so the session-start hook
+//! can show the link to the user ([`live_url`]). The hook puts it in the
+//! message shown to the user, never in the model's context. The file is
+//! removed when the panel stops; one left by a killed panel is removed by
+//! the next session start that finds nothing answering at its address.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -58,6 +65,57 @@ pub fn new_token() -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no random source: {e}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Where a running panel keeps its address: `<store>.serve`.
+pub fn state_path(db_path: &Path) -> std::path::PathBuf {
+    let mut p = db_path.as_os_str().to_os_string();
+    p.push(".serve");
+    std::path::PathBuf::from(p)
+}
+
+/// Removes the panel's address file when the panel stops.
+pub struct Published(std::path::PathBuf);
+
+impl Drop for Published {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// How long the session-start hook waits for a panel to answer.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// The address of the panel running for `db_path`, when one answers with
+/// the token it published; `None` otherwise. A file whose panel does not
+/// answer at all is removed (the panel was killed), so a stale file costs
+/// one session start at most.
+pub fn live_url(db_path: &Path) -> Option<String> {
+    let path = state_path(db_path);
+    let text = std::fs::read_to_string(&path).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let port = u16::try_from(v["port"].as_u64()?).ok()?;
+    let token = v["token"].as_str()?;
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) else {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    };
+    stream.set_read_timeout(Some(PROBE_TIMEOUT)).ok()?;
+    stream.set_write_timeout(Some(PROBE_TIMEOUT)).ok()?;
+    let request = format!(
+        "GET /api/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+         X-Muistio-Token: {token}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut status = String::new();
+    BufReader::new(stream).read_line(&mut status).ok()?;
+    status
+        .starts_with("HTTP/1.1 200")
+        .then(|| format!("http://127.0.0.1:{port}/#t={token}"))
 }
 
 /// Whether two strings are equal, taking the same time wherever they differ.
@@ -98,6 +156,22 @@ impl Panel {
     /// The address to open, token included (in the fragment).
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}/#t={}", self.port, self.token)
+    }
+
+    /// Write the panel's address to [`state_path`] (owner-only), for the
+    /// session-start hook; the file goes when the returned guard drops.
+    pub fn publish(&self, db_path: &Path) -> Result<Published> {
+        let path = state_path(db_path);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut f = options
+            .open(&path)
+            .with_context(|| format!("cannot write {}", path.display()))?;
+        let state = json!({ "port": self.port, "token": self.token, "pid": std::process::id() });
+        f.write_all(state.to_string().as_bytes())?;
+        Ok(Published(path))
     }
 
     /// Serve until the process is stopped. A failed request is answered or
@@ -392,6 +466,51 @@ mod tests {
         r.method = "POST".into();
         r.body = body.as_bytes().to_vec();
         r
+    }
+
+    #[test]
+    fn a_running_panel_is_found_and_a_dead_one_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("m.db");
+        assert_eq!(live_url(&db), None, "no panel");
+        let mut panel = Panel::bind(&db, 0).unwrap();
+        let url = panel.url();
+        let guard = panel.publish(&db).unwrap();
+        let listener = panel.listener.try_clone().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            panel.handle(stream).unwrap();
+            panel
+        });
+        assert_eq!(live_url(&db).as_deref(), Some(url.as_str()));
+        let panel = server.join().unwrap();
+
+        // Another token at the same address: not this panel.
+        let wrong = json!({ "port": panel.port, "token": "0".repeat(64) });
+        std::fs::write(state_path(&db), wrong.to_string()).unwrap();
+        let listener = panel.listener.try_clone().unwrap();
+        let mut panel = panel;
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            panel.handle(stream).unwrap();
+        });
+        assert_eq!(live_url(&db), None);
+        server.join().unwrap();
+        assert!(state_path(&db).exists(), "it answered: the file stays");
+
+        // Stopped (guard dropped) or killed (nothing listening): gone.
+        drop(guard);
+        assert!(!state_path(&db).exists());
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let dead = json!({ "port": port, "token": "a".repeat(64) });
+        std::fs::write(state_path(&db), dead.to_string()).unwrap();
+        assert_eq!(live_url(&db), None);
+        assert!(
+            !state_path(&db).exists(),
+            "a killed panel's file is removed"
+        );
     }
 
     #[test]

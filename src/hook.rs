@@ -9,7 +9,12 @@
 //! * Output on exit 0: a JSON object. `hookSpecificOutput.additionalContext`
 //!   (with `hookEventName`) is added to Claude's context for SessionStart,
 //!   UserPromptSubmit and PreToolUse; the top-level `systemMessage` is shown
-//!   to the user. No output means "nothing to add".
+//!   to the user (only to the user: the model does not see it). No output
+//!   means "nothing to add".
+//!
+//! At session start, when `muistio serve` is running for the store, the
+//! panel's link is shown to the user in `systemMessage`. The link carries
+//! the panel's access token, so it never goes into the model's context.
 //!
 //! This module is the only place that knows that contract.
 //!
@@ -243,9 +248,13 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
                 // A busy store is pruned at a later session start.
                 log_line(&format!("prune log: {e:#}"));
             }
+            let panel = (event == "SessionStart")
+                .then(|| crate::serve::live_url(db_path))
+                .flatten()
+                .map(|url| format!("Muistio panel: {url}"));
             let mut policy = Policy::from_env(trigger);
             if policy.budget == 0 {
-                return Ok(None);
+                return Ok(panel.map(|m| json!({ "systemMessage": m })));
             }
             // At session start, one line about the last session with edits
             // here, paid for out of the same budget.
@@ -271,7 +280,16 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
                 (None, Some(l)) => Some(l),
                 (None, None) => None,
             };
-            Ok(text.map(|t| context_output(event, t)))
+            Ok(match (text, panel) {
+                (Some(t), Some(m)) => {
+                    let mut out = context_output(event, t);
+                    out["systemMessage"] = json!(m);
+                    Some(out)
+                }
+                (Some(t), None) => Some(context_output(event, t)),
+                (None, Some(m)) => Some(json!({ "systemMessage": m })),
+                (None, None) => None,
+            })
         }
         agents::RECORD_EDIT => {
             let cwd = cwd_of(input)?;
@@ -549,6 +567,55 @@ mod tests {
             !edit(Some("agent-1")),
             "the subagent's context was not compacted"
         );
+    }
+
+    #[test]
+    fn a_running_panel_is_shown_to_the_user_not_to_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("m.db");
+        let store = Store::open(&db).unwrap();
+        gate::write(
+            &store,
+            &NewMemory {
+                kind: Kind::Rule,
+                title: "Always run the linter".into(),
+                body: "Always run the linter before a commit".into(),
+                project: None,
+                anchors: Vec::new(),
+                source_key: None,
+                aliases: Vec::new(),
+            },
+            gate::Approval::Explicit,
+        )
+        .unwrap();
+        drop(store);
+        let input = HookInput {
+            session_id: Some("s".into()),
+            cwd: Some(dir.path().to_string_lossy().to_string()),
+            source: Some("startup".into()),
+            ..HookInput::default()
+        };
+        let out = handle("SessionStart", &input, &db).unwrap().unwrap();
+        assert!(out.get("systemMessage").is_none(), "no panel running");
+
+        let mut panel = crate::serve::Panel::bind(&db, 0).unwrap();
+        let url = panel.url();
+        let published = panel.publish(&db).unwrap();
+        std::thread::spawn(move || panel.run());
+        let out = handle("SessionStart", &input, &db).unwrap().unwrap();
+        assert_eq!(out["systemMessage"], format!("Muistio panel: {url}"));
+        let token = url.rsplit("#t=").next().unwrap();
+        let context = out["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(context.contains("linter"), "memories still injected");
+        assert!(
+            !context.contains(token),
+            "the token never reaches the model"
+        );
+        drop(published);
+        let out = handle("SessionStart", &input, &db).unwrap().unwrap();
+        assert!(out.get("systemMessage").is_none(), "stopped panel");
     }
 
     #[test]

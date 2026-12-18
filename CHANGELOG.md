@@ -14,6 +14,6 @@ First public version (0.1.0), not yet tagged.
 - Search across languages through a small curated lexicon (English, Finnish and Turkish throughout; eight more languages for common concepts), plus per-memory aliases.
 - Import of Claude Code auto-memory directories and of durable observations from a claude-mem database; export and restore as JSON; `sync` across machines through a folder or a private git repository.
 - `<private>` blocks and credentials are removed on every write.
-- `view` (one HTML page), `serve` (a live local panel), `statusline`, and a work log of the files each session edited and their commits.
+- `view` (one HTML page), `serve` (a live local panel, whose link a new session shows you while it runs), `statusline`, and a work log of the files each session edited and their commits.
 - A store is upgraded under the write lock in one transaction, after a verified backup; without the backup the upgrade does not run.
 - Release binaries for Linux, macOS and Windows built from a tag.
