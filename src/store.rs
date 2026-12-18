@@ -450,6 +450,27 @@ fn persist_wal(conn: &Connection) {
     }
 }
 
+/// Switch the store to WAL (a no-op when it already is, as every store
+/// Muistio created is). Two connections switching a store at once (a new
+/// store opened by a hook and the MCP server together) make SQLite answer
+/// one of them `SQLITE_BUSY` at once, without its busy handler, to avoid a
+/// deadlock; that one tries again for up to two seconds.
+fn set_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let mut tries = 0;
+    loop {
+        match conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0)) {
+            Ok(_) => return Ok(()),
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy && tries < 40 =>
+            {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 const NOW_SQL: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
 impl Store {
@@ -505,11 +526,13 @@ impl Store {
         // with a cold page cache, and a search reads many FTS pages; mapped
         // reads skip a system call per page (about 40% of a search on a
         // store of 6 000 memories, measured on Windows).
+        conn.execute_batch("PRAGMA busy_timeout = 2000;")?;
+        set_wal(&conn).context("cannot set up the database connection")?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; \
-             PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 2000; \
+            "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; \
              PRAGMA journal_size_limit = 0; PRAGMA mmap_size = 268435456;",
-        )?;
+        )
+        .context("cannot set up the database connection")?;
         persist_wal(&conn);
         conn.create_scalar_function(
             "muistio_index_text",
@@ -1195,11 +1218,13 @@ pub fn upgrade_backup_path(db: &Path, version: usize) -> std::path::PathBuf {
     db.with_file_name(name)
 }
 
-/// Before an existing file store is upgraded, copy it whole (WAL included)
-/// with `VACUUM INTO` to `<file>.v<version>.bak`. An upgrade that cannot
-/// write its backup does not run: a failed migration must never leave a
-/// store without a copy of what it was. A backup already present for the
-/// same version is kept (an earlier attempt took it). Only the newest
+/// Before an existing file store is upgraded, copy it whole (committed WAL
+/// content included) to `<file>.v<version>.bak`, through SQLite's backup
+/// API (`VACUUM INTO` cannot run inside the upgrade's write transaction). The copy goes
+/// to a temporary file first, is checked (it opens and holds `version`),
+/// and only then is renamed into place: a file left at the final name by
+/// an interrupted attempt is replaced, never trusted. An upgrade that
+/// cannot write its backup does not run. Only the newest
 /// [`UPGRADE_BACKUPS_KEPT`] backups are kept.
 fn backup_before_upgrade(
     conn: &Connection,
@@ -1210,21 +1235,44 @@ fn backup_before_upgrade(
         return Ok(()); // in memory: nothing to lose on disk
     };
     let backup = backup_path(db, version);
-    if !backup.exists() {
-        conn.execute("VACUUM INTO ?1", [backup.to_string_lossy()])
-            .with_context(|| {
-                format!(
-                    "cannot back up {} to {} before upgrading it from schema v{version}; \
-                     the store was not changed",
-                    db.display(),
-                    backup.display()
-                )
-            })?;
-        crate::paths::log_line(&format!(
-            "upgrade: backed up schema v{version} to {}",
-            backup.display()
-        ));
+    let mut tmp = backup.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    let copy = || -> Result<()> {
+        let _ = std::fs::remove_file(&tmp);
+        {
+            // A second, read-only connection: the upgrade's own connection
+            // holds the write lock, and the backup API cannot read through
+            // it. In WAL mode a reader proceeds beside the writer, and sees
+            // the store as it is before any step runs (nothing written yet).
+            let src = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let mut dst = Connection::open(&tmp)?;
+            rusqlite::backup::Backup::new(&src, &mut dst)?.run_to_completion(
+                4096,
+                std::time::Duration::ZERO,
+                None,
+            )?;
+            let v: i64 = dst.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            anyhow::ensure!(v as usize == version, "the copy holds schema v{v}");
+        }
+        std::fs::rename(&tmp, &backup)?;
+        Ok(())
+    };
+    if let Err(e) = copy() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| {
+            format!(
+                "cannot back up {} to {} before upgrading it from schema v{version}; \
+                 the store was not changed",
+                db.display(),
+                backup.display()
+            )
+        });
     }
+    crate::paths::log_line(&format!(
+        "upgrade: backed up schema v{version} to {}",
+        backup.display()
+    ));
     prune_upgrade_backups(db);
     Ok(())
 }
@@ -1268,25 +1316,18 @@ fn migrate_with(
     conn: &mut Connection,
     backup_path: fn(&Path, usize) -> std::path::PathBuf,
 ) -> Result<()> {
-    let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let current = current as usize;
-    anyhow::ensure!(
-        current <= MIGRATIONS.len(),
-        "database schema v{current} is newer than this muistio (knows v{}); upgrade muistio",
-        MIGRATIONS.len()
-    );
-    if current > 0 && current < MIGRATIONS.len() {
-        backup_before_upgrade(conn, current, backup_path)?;
+    // Fast path, no lock: a current store is the common case (every hook).
+    if schema_of(conn)? == MIGRATIONS.len() {
+        return Ok(());
     }
-    for (i, sql) in MIGRATIONS.iter().enumerate().skip(current) {
-        let tx = conn.transaction()?;
-        tx.execute_batch(sql)
-            .with_context(|| format!("migration v{} failed", i + 1))?;
-        tx.pragma_update(None, "user_version", (i + 1) as i64)?;
-        tx.commit()?;
-    }
-    let rewrote = (current + 1..=MIGRATIONS.len()).any(|v| REWRITING.contains(&v));
-    if current > 0 && rewrote {
+    // Another process (the MCP server beside a session-start hook) may be
+    // upgrading the same store: wait for it rather than fail.
+    conn.busy_timeout(std::time::Duration::from_secs(120))?;
+    let upgraded = upgrade_locked(conn, backup_path);
+    conn.busy_timeout(std::time::Duration::from_millis(2000))?;
+    let from = upgraded?;
+    let rewrote = (from + 1..=MIGRATIONS.len()).any(|v| REWRITING.contains(&v));
+    if from > 0 && rewrote {
         // Outside any transaction. Another connection (a hook) may hold the
         // store; then the space is reused by later writes instead.
         if let Err(e) = conn.execute_batch("VACUUM") {
@@ -1294,6 +1335,53 @@ fn migrate_with(
         }
     }
     Ok(())
+}
+
+fn schema_of(conn: &Connection) -> Result<usize> {
+    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let v = v as usize;
+    anyhow::ensure!(
+        v <= MIGRATIONS.len(),
+        "database schema v{v} is newer than this muistio (knows v{}); upgrade muistio",
+        MIGRATIONS.len()
+    );
+    Ok(v)
+}
+
+/// The upgrade itself, under the write lock: the version is read again
+/// once the lock is held (another process may have upgraded meanwhile),
+/// the backup is taken, and every step runs in one transaction, so a
+/// store is either at its old version or at the new one. Returns the
+/// version the store was at (the new one if there was nothing to do).
+fn upgrade_locked(
+    conn: &mut Connection,
+    backup_path: fn(&Path, usize) -> std::path::PathBuf,
+) -> Result<usize> {
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .context("cannot take the write lock to upgrade")?;
+    let steps = || -> Result<usize> {
+        let current = schema_of(conn)?;
+        if current > 0 && current < MIGRATIONS.len() {
+            backup_before_upgrade(conn, current, backup_path)?;
+        }
+        for (i, sql) in MIGRATIONS.iter().enumerate().skip(current) {
+            conn.execute_batch(sql)
+                .with_context(|| format!("migration v{} failed", i + 1))?;
+            conn.pragma_update(None, "user_version", (i + 1) as i64)?;
+        }
+        Ok(current)
+    };
+    match steps() {
+        Ok(from) => {
+            conn.execute_batch("COMMIT")
+                .context("cannot commit the upgrade")?;
+            Ok(from)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1368,6 +1456,57 @@ mod tests {
             .query_row("SELECT count(*) FROM memory", [], |r| r.get(0))
             .unwrap();
         assert_eq!((v, n), (9, 2), "the store was not changed");
+    }
+
+    #[test]
+    fn a_leftover_backup_file_is_replaced_not_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        old_store(&path, 9, 3);
+        let backup = upgrade_backup_path(&path, 9);
+        std::fs::write(&backup, "x").unwrap(); // an interrupted attempt
+        Store::open(&path).unwrap();
+        let copy = Connection::open(&backup).unwrap();
+        let n: i64 = copy
+            .query_row("SELECT count(*) FROM memory", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 3, "a real backup replaced the leftover");
+    }
+
+    #[test]
+    fn stores_opened_at_once_upgrade_exactly_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        old_store(&path, 9, 20);
+        {
+            // About 50 MB, so the backup takes long enough for opens to overlap.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE junk (b BLOB)").unwrap();
+            for _ in 0..50 {
+                conn.execute("INSERT INTO junk VALUES (zeroblob(1048576))", [])
+                    .unwrap();
+            }
+        }
+        let start = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let (path, start) = (path.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    Store::open(&path).map(|_| ()).map_err(|e| format!("{e:#}"))
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), MIGRATIONS.len());
+        let copy = Connection::open(upgrade_backup_path(&path, 9)).unwrap();
+        let v: i64 = copy
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 9);
     }
 
     #[test]
