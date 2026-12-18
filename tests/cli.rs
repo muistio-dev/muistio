@@ -606,9 +606,10 @@ fn serve_answers_on_loopback_with_the_launch_token_only() {
         .spawn()
         .unwrap();
     let mut first = String::new();
-    BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut first)
-        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    stdout.read_line(&mut first).unwrap();
+    // Like `muistio serve | head -1`: the panel outlives its closed stdout.
+    drop(stdout);
     let url = first.trim().rsplit(' ').next().unwrap().to_string();
     let (port, token) = url
         .strip_prefix("http://127.0.0.1:")

@@ -642,14 +642,18 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<ExitCode> {
             let mut panel = crate::serve::Panel::bind(&db_path, port)?;
             let url = panel.url();
             writeln!(out, "Muistio panel: {url}")?;
-            writeln!(
+            out.flush()?;
+            // Past the address, output is a courtesy: whoever started the
+            // panel may have read the first line and closed the pipe
+            // (`muistio serve | head -1`), and the panel must go on.
+            let _ = writeln!(
                 out,
                 "Only this machine can reach it; the link carries this launch's access token. Ctrl+C stops it."
-            )?;
-            out.flush()?;
+            )
+            .and_then(|()| out.flush());
             if open && !open_in_browser(&url) {
-                writeln!(out, "could not open a browser; open the address yourself")?;
-                out.flush()?;
+                let _ = writeln!(out, "could not open a browser; open the address yourself")
+                    .and_then(|()| out.flush());
             }
             panel.run()?;
             Ok(ExitCode::SUCCESS)
