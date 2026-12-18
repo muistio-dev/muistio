@@ -295,6 +295,28 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<ExitCode> {
                     ""
                 }
             )?;
+            if let Some(home) = std::env::home_dir() {
+                let exe = this_program()?;
+                for setup in crate::install::setups(&home) {
+                    let problems = setup.problems(&exe);
+                    writeln!(
+                        out,
+                        "{:<9}: hooks {}/{}{}{}",
+                        setup.agent.to_string(),
+                        setup.events_found.len(),
+                        setup.events_found.len() + setup.events_missing.len(),
+                        match setup.mcp {
+                            Some(true) => ", MCP registered",
+                            Some(false) => ", MCP not registered",
+                            None => "",
+                        },
+                        if problems.is_empty() { ", ok" } else { "" }
+                    )?;
+                    for p in problems {
+                        writeln!(out, "           {p}")?;
+                    }
+                }
+            }
             let f = crate::doctor::analyse(&store, julian_now(), days)?;
             let show = |n: usize| if all { n } else { n.min(20) };
             let title = |id: i64| -> Result<String> {

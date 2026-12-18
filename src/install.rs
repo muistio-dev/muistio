@@ -29,16 +29,22 @@ pub struct FileChange {
 /// (first word, quotes and PowerShell's `&` removed) is named `muistio` or
 /// `muistio.exe`, and its next word is `hook`.
 pub fn is_muistio_hook(command: &str) -> bool {
+    hook_program(command).is_some()
+}
+
+/// The program a Muistio hook command runs (as written, unquoted), or
+/// `None` when the command is not a Muistio hook.
+pub fn hook_program(command: &str) -> Option<&str> {
     let rest = command.trim_start().trim_start_matches('&').trim_start();
     let (program, after) = if let Some(q) = rest.strip_prefix('"') {
         match q.split_once('"') {
             Some((p, a)) => (p, a),
-            None => return false,
+            None => return None,
         }
     } else if let Some(q) = rest.strip_prefix('\'') {
         match q.split_once('\'') {
             Some((p, a)) => (p, a),
-            None => return false,
+            None => return None,
         }
     } else {
         rest.split_once(char::is_whitespace).unwrap_or((rest, ""))
@@ -48,7 +54,9 @@ pub fn is_muistio_hook(command: &str) -> bool {
         .next()
         .unwrap_or(program)
         .to_ascii_lowercase();
-    (name == "muistio" || name == "muistio.exe") && after.split_whitespace().next() == Some("hook")
+    ((name == "muistio" || name == "muistio.exe")
+        && after.split_whitespace().next() == Some("hook"))
+    .then_some(program)
 }
 
 /// The hook command of an entry: Claude Code, Codex and Gemini nest it in
@@ -401,6 +409,141 @@ pub fn installed_hooks(agent: Agent, home: &Path) -> Result<Vec<String>> {
     Ok(commands)
 }
 
+/// One agent's setup, as `muistio doctor` reports it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Setup {
+    pub agent: Agent,
+    /// Events Muistio installs that have a Muistio hook.
+    pub events_found: Vec<String>,
+    /// Events Muistio installs that have none.
+    pub events_missing: Vec<String>,
+    /// Each distinct program the hooks run.
+    pub programs: Vec<String>,
+    /// Programs given as a path that does not exist.
+    pub missing_programs: Vec<String>,
+    /// `Some(true)` registered, `Some(false)` not, `None` unknown.
+    pub mcp: Option<bool>,
+}
+
+impl Setup {
+    /// Every problem, in words; empty when the setup is sound for `exe`.
+    pub fn problems(&self, exe: &str) -> Vec<String> {
+        let mut p = Vec::new();
+        if !self.events_missing.is_empty() {
+            p.push(format!(
+                "no hook for {} (run `muistio install --agent {}`)",
+                self.events_missing.join(", "),
+                self.agent
+            ));
+        }
+        for m in &self.missing_programs {
+            p.push(format!(
+                "hooks run {m}, which does not exist (run `muistio install --agent {}`)",
+                self.agent
+            ));
+        }
+        let norm = |s: &str| s.replace('\\', "/").to_ascii_lowercase();
+        for o in self
+            .programs
+            .iter()
+            .filter(|pr| pr.contains(['/', '\\']) && norm(pr) != norm(exe))
+            .filter(|pr| !self.missing_programs.contains(pr))
+        {
+            p.push(format!("hooks run {o}, not this program ({exe})"));
+        }
+        if self.mcp == Some(false) {
+            p.push(format!(
+                "MCP server not registered (run `muistio install --agent {}`)",
+                self.agent
+            ));
+        }
+        p
+    }
+}
+
+/// Whether the MCP server is registered for `agent`: read from the file
+/// the agent keeps it in (Claude Code: `~/.claude.json`, user scope;
+/// Codex: `~/.codex/config.toml`).
+fn mcp_registered(agent: Agent, home: &Path) -> Option<bool> {
+    let read = |path: &Path| -> Option<Value> {
+        // A missing file says nothing: the server may be registered
+        // another way (a project's .mcp.json, a plugin).
+        path.exists()
+            .then(|| read_json(path).ok().map(|(_, v)| v))
+            .flatten()
+    };
+    match agent {
+        Agent::Claude => {
+            let v = read(&home.join(".claude.json"))?;
+            Some(v["mcpServers"].get("muistio").is_some())
+        }
+        Agent::Codex => {
+            let text = std::fs::read_to_string(home.join(".codex").join("config.toml")).ok()?;
+            Some(text.lines().any(|l| {
+                let l = l.trim();
+                l == "[mcp_servers.muistio]" || l == "[mcp_servers.\"muistio\"]"
+            }))
+        }
+        Agent::Gemini | Agent::Cursor => {
+            let v = read(&mcp_file(agent, home)?)?;
+            Some(v["mcpServers"].get("muistio").is_some())
+        }
+    }
+}
+
+/// The setup of every agent that has Muistio hooks, and of Claude Code
+/// always (the default agent), for `muistio doctor`.
+pub fn setups(home: &Path) -> Vec<Setup> {
+    [Agent::Claude, Agent::Codex, Agent::Gemini, Agent::Cursor]
+        .into_iter()
+        .filter_map(|agent| {
+            let commands = installed_hooks(agent, home).unwrap_or_default();
+            if commands.is_empty() && agent != Agent::Claude {
+                return None;
+            }
+            let expected: Vec<String> = crate::agents::config(agent, "muistio")["hooks"]
+                .as_object()
+                .map(|o| o.keys().cloned().collect())
+                .unwrap_or_default();
+            let (_, settings) = read_json(&hooks_file(agent, home)).unwrap_or((None, json!({})));
+            let has = |event: &str| {
+                settings["hooks"][event]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|g| {
+                        entry_is_ours(g)
+                            || g["hooks"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .any(entry_is_ours)
+                    })
+            };
+            let (events_found, events_missing) = expected.into_iter().partition(|e| has(e));
+            let mut programs: Vec<String> = commands
+                .iter()
+                .filter_map(|c| hook_program(c).map(str::to_string))
+                .collect();
+            programs.sort();
+            programs.dedup();
+            let missing_programs = programs
+                .iter()
+                .filter(|p| p.contains(['/', '\\']) && !Path::new(p.as_str()).exists())
+                .cloned()
+                .collect();
+            Some(Setup {
+                agent,
+                events_found,
+                events_missing,
+                programs,
+                missing_programs,
+                mcp: mcp_registered(agent, home),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,6 +720,41 @@ mod tests {
         let err = plan_install(Agent::Claude, home.path(), EXE, true).unwrap_err();
         assert!(format!("{err:#}").contains("not valid JSON"), "{err:#}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn setup_reports_what_is_missing_or_stale() {
+        let home = tempfile::tempdir().unwrap();
+        let s = &setups(home.path())[0];
+        assert_eq!(s.agent, Agent::Claude);
+        assert_eq!(s.events_found.len(), 0);
+        assert_eq!(s.mcp, None, "no ~/.claude.json: unknown");
+        assert!(!s.problems(EXE).is_empty());
+
+        // Installed with this program, MCP registered: sound.
+        let exe = home.path().join("muistio.exe");
+        std::fs::write(&exe, "").unwrap();
+        let exe = exe.to_string_lossy().replace('\\', "/");
+        for c in plan_install(Agent::Claude, home.path(), &exe, true).unwrap() {
+            write_change(&c).unwrap();
+        }
+        std::fs::write(
+            home.path().join(".claude.json"),
+            r#"{"mcpServers":{"muistio":{"command":"x","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+        let all = setups(home.path());
+        assert_eq!(all.len(), 1, "agents without hooks are left out");
+        assert_eq!(all[0].events_found.len(), 4);
+        assert_eq!(all[0].problems(&exe), Vec::<String>::new());
+
+        // Run from somewhere else: the hooks point at another program.
+        assert_eq!(all[0].problems("/other/muistio").len(), 1);
+
+        // The program is gone.
+        std::fs::remove_file(&exe).unwrap();
+        let p = setups(home.path())[0].problems(&exe);
+        assert!(p.iter().any(|m| m.contains("does not exist")), "{p:?}");
     }
 
     #[test]
