@@ -182,14 +182,25 @@ fn install_command(
     }
     if mcp && let Some(argv) = install::mcp_cli(agent, &exe, add) {
         let shown = argv.join(" ");
-        if dry_run {
-            writeln!(out, "would run: {shown}")?;
-        } else {
-            // Re-adding replaces an older registration (another path).
-            if add && let Some(rm) = install::mcp_cli(agent, &exe, false) {
-                let _ = run_quiet(&rm);
-            }
-            match run_quiet(&argv) {
+        // An existing registration is never removed by install: the owner
+        // may have given it env or arguments that a new `add` would drop.
+        let registered = add
+            .then(|| install::cli_mcp_registration(agent, &home))
+            .flatten();
+        let same = |c: &str| c.replace('\\', "/").eq_ignore_ascii_case(&exe);
+        match registered {
+            Some(Some(cmd)) if same(&cmd) => writeln!(out, "MCP server already registered")?,
+            Some(Some(cmd)) => writeln!(
+                out,
+                "MCP server already registered with {cmd}, not with this program; to change \
+                 that: {} && {shown}",
+                install::mcp_cli(agent, &exe, false)
+                    .unwrap_or_default()
+                    .join(" ")
+            )?,
+            Some(None) => writeln!(out, "MCP server already registered (left as it is)")?,
+            None if dry_run => writeln!(out, "would run: {shown}")?,
+            None => match run_quiet(&argv) {
                 Ok(true) => writeln!(out, "ran: {shown}")?,
                 Ok(false) if !add => writeln!(out, "no MCP server to remove ({shown} found none)")?,
                 Ok(false) => writeln!(
@@ -202,7 +213,7 @@ fn install_command(
                     argv[0],
                     if add { "register" } else { "remove" }
                 )?,
-            }
+            },
         }
     }
     if add && !dry_run {
@@ -216,23 +227,43 @@ fn install_command(
                 "Installed:"
             }
         )?;
+        if let Some(note) = crate::agents::install_note(agent) {
+            writeln!(out, "{note}")?;
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
 
-/// Run a command with its output discarded; whether it succeeded, or an
-/// error when it cannot be started (not on PATH).
-fn run_quiet(argv: &[String]) -> std::io::Result<bool> {
-    // `claude` and `codex` are npm shims (.cmd) on Windows: run them
-    // through cmd so PATHEXT applies.
-    let mut cmd = if cfg!(windows) {
-        let mut c = std::process::Command::new("cmd");
-        c.arg("/C").arg(&argv[0]);
-        c
+/// The full path of `program` found on `PATH` (with `PATHEXT` on Windows,
+/// where `claude` and `codex` are `.cmd` shims), so it can be run directly
+/// rather than through a shell.
+fn find_on_path(program: &str) -> Option<PathBuf> {
+    let exts: Vec<String> = if cfg!(windows) {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".EXE;.CMD;.BAT".into())
+            .split(';')
+            .filter(|e| !e.is_empty())
+            .map(str::to_string)
+            .collect()
     } else {
-        std::process::Command::new(&argv[0])
+        vec![String::new()]
     };
-    cmd.args(&argv[1..])
+    std::env::split_paths(&std::env::var_os("PATH")?).find_map(|dir| {
+        exts.iter()
+            .map(|e| dir.join(format!("{program}{e}")))
+            .find(|p| p.is_file())
+    })
+}
+
+/// Run a command with its output discarded: whether it succeeded, or a
+/// `NotFound` error when the program is not on `PATH`. The program is run
+/// directly (Rust quotes the arguments of a `.cmd` safely), not through
+/// `cmd /C`, which would split a path holding `&`.
+fn run_quiet(argv: &[String]) -> std::io::Result<bool> {
+    let program =
+        find_on_path(&argv[0]).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    std::process::Command::new(program)
+        .args(&argv[1..])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

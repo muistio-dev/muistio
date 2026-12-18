@@ -10,8 +10,9 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# Read-only by default; only the release job may write.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -21,7 +22,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Older Ubuntu: the binary then runs on older glibc too.
+          # Older Ubuntu: the binary then runs on older glibc too. The arm
+          # runner is free for public repositories.
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
           - { target: x86_64-apple-darwin, os: macos-latest }
@@ -37,8 +39,14 @@ jobs:
         run: |
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
+      # Static C runtime on Windows: the binary runs without the VC++
+      # redistributable installed.
+      - name: Static CRT (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+      # x86_64 macOS tests run under Rosetta on the arm64 runner.
       - run: cargo test --locked --target ${{ matrix.target }}
-        if: matrix.target != 'x86_64-apple-darwin'
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package
         shell: bash
@@ -62,9 +70,12 @@ jobs:
             muistio-*.tar.gz*
             muistio-*.zip*
 
+  # Needs every target on purpose: a release is complete or not made.
   release:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:

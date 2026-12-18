@@ -15,5 +15,5 @@ First public version (0.1.0), not yet tagged.
 - Import of Claude Code auto-memory directories and of durable observations from a claude-mem database; export and restore as JSON; `sync` across machines through a folder or a private git repository.
 - `<private>` blocks and credentials are removed on every write.
 - `view` (one HTML page), `serve` (a live local panel), `statusline`, and a work log of the files each session edited and their commits.
-- A store is backed up before a schema upgrade, and the upgrade does not run without the backup.
+- A store is upgraded under the write lock in one transaction, after a verified backup; without the backup the upgrade does not run.
 - Release binaries for Linux, macOS and Windows built from a tag.

@@ -357,6 +357,21 @@ pub fn config(agent: Agent, command: &str) -> Value {
     }
 }
 
+/// What the owner still has to do, or know, after `muistio install`.
+pub fn install_note(agent: Agent) -> Option<&'static str> {
+    match agent {
+        Agent::Codex => Some(
+            "Codex runs new hooks only once you have reviewed and trusted them: open Codex \
+             and run /hooks.",
+        ),
+        Agent::Cursor => Some(
+            "Cursor cannot add context when a prompt is sent, so prompts get no memories; \
+             session start and file tools do.",
+        ),
+        Agent::Claude | Agent::Gemini => None,
+    }
+}
+
 /// Where `agent` reads the configuration from `config`, and how to add
 /// the MCP server.
 pub fn config_help(agent: Agent) -> &'static str {

@@ -6,9 +6,12 @@
 //! installs. Merging touches only entries whose command runs this program's
 //! `hook` subcommand: every other setting, hook and server is kept as it
 //! was, in its order. Running install twice changes nothing the second
-//! time. Before a file is changed it is copied to `<file>.muistio-backup`,
-//! and the new text is written to a temporary file and renamed over it.
-//! The database is never touched.
+//! time, and an entry updated in place keeps what the owner added to it
+//! (a timeout, environment variables before the program). Before Muistio
+//! first changes a file, the file is copied to `<file>.muistio-backup`
+//! (kept, never overwritten); the new text is written to a temporary file
+//! with the old file's permissions and renamed over it (over a symbolic
+//! link's target, not the link). The database is never touched.
 
 use std::path::{Path, PathBuf};
 
@@ -25,38 +28,85 @@ pub struct FileChange {
     pub new_text: Option<String>,
 }
 
-/// Whether a hook command runs Muistio's `hook` subcommand: its program
-/// (first word, quotes and PowerShell's `&` removed) is named `muistio` or
-/// `muistio.exe`, and its next word is `hook`.
-pub fn is_muistio_hook(command: &str) -> bool {
-    hook_program(command).is_some()
+/// A Muistio hook command, taken apart.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HookCommand {
+    /// The program as written, unquoted (PowerShell's `''` read as `'`).
+    pub program: String,
+    /// Length of the leading `NAME=value` assignments the owner put before
+    /// the program (POSIX shells), kept when the entry is updated.
+    pub env_prefix: usize,
 }
 
-/// The program a Muistio hook command runs (as written, unquoted), or
-/// `None` when the command is not a Muistio hook.
-pub fn hook_program(command: &str) -> Option<&str> {
-    let rest = command.trim_start().trim_start_matches('&').trim_start();
-    let (program, after) = if let Some(q) = rest.strip_prefix('"') {
-        match q.split_once('"') {
-            Some((p, a)) => (p, a),
-            None => return None,
+/// Whether a hook command runs Muistio's `hook` subcommand: see
+/// [`hook_command`].
+pub fn is_muistio_hook(command: &str) -> bool {
+    hook_command(command).is_some()
+}
+
+/// A hook command of exactly the shape Muistio installs: optional
+/// `NAME=value` assignments, then a program named `muistio` or
+/// `muistio.exe` (bare, in double quotes, or after PowerShell's `&` in
+/// single quotes), then `hook <Event>` and optionally `--agent <name>`,
+/// and nothing else. A command that does more (`… | tee log`) is the
+/// owner's own and is never touched.
+pub fn hook_command(command: &str) -> Option<HookCommand> {
+    let start = command.len() - command.trim_start().len();
+    let mut rest = &command[start..];
+    let mut env_prefix = start;
+    loop {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let word = &rest[..end];
+        let is_assignment = word.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty()
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+                && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+        });
+        if !is_assignment || end == rest.len() {
+            break;
         }
+        let next = rest[end..].trim_start();
+        env_prefix += rest.len() - next.len();
+        rest = next;
+    }
+    if let Some(r) = rest.strip_prefix('&') {
+        rest = r.trim_start();
+    }
+    let (program, after): (String, &str) = if let Some(q) = rest.strip_prefix('"') {
+        let (p, a) = q.split_once('"')?;
+        (p.to_string(), a)
     } else if let Some(q) = rest.strip_prefix('\'') {
-        match q.split_once('\'') {
-            Some((p, a)) => (p, a),
-            None => return None,
+        // PowerShell: '' inside single quotes is one quote.
+        let mut program = String::new();
+        let mut end = None;
+        let mut chars = q.char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
+            if c != '\'' {
+                program.push(c);
+            } else if chars.peek().is_some_and(|&(_, n)| n == '\'') {
+                program.push('\'');
+                chars.next();
+            } else {
+                end = Some(i + 1);
+                break;
+            }
         }
+        (program, &q[end?..])
     } else {
-        rest.split_once(char::is_whitespace).unwrap_or((rest, ""))
+        let (p, a) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        (p.to_string(), a)
     };
     let name = program
         .rsplit(['/', '\\'])
         .next()
-        .unwrap_or(program)
+        .unwrap_or(&program)
         .to_ascii_lowercase();
-    ((name == "muistio" || name == "muistio.exe")
-        && after.split_whitespace().next() == Some("hook"))
-    .then_some(program)
+    let words: Vec<&str> = after.split_whitespace().collect();
+    let shape = matches!(words.as_slice(), ["hook", _] | ["hook", _, "--agent", _]);
+    ((name == "muistio" || name == "muistio.exe") && shape).then_some(HookCommand {
+        program,
+        env_prefix,
+    })
 }
 
 /// The hook command of an entry: Claude Code, Codex and Gemini nest it in
@@ -93,6 +143,27 @@ fn find_ours(list: &[Value], group: &Value) -> Option<(usize, Option<usize>)> {
     })
 }
 
+/// Update an existing Muistio hook entry from Muistio's own (`new`): the
+/// command becomes Muistio's, after any `NAME=value` assignments the owner
+/// put before it; every other field the owner set (a timeout, a status
+/// message) stays, and fields only Muistio's entry has are added.
+fn update_entry(old: &mut Value, new: &Value) {
+    let prefix = old["command"]
+        .as_str()
+        .and_then(|c| hook_command(c).map(|h| c[..h.env_prefix].to_string()))
+        .unwrap_or_default();
+    let command = format!("{prefix}{}", new["command"].as_str().unwrap_or_default());
+    if let (Some(o), Some(n)) = (old.as_object_mut(), new.as_object()) {
+        for (k, v) in n {
+            if k != "command" && k != "hooks" && !o.contains_key(k) {
+                o.insert(k.clone(), v.clone());
+            }
+        }
+        o.insert("command".into(), Value::String(command));
+        o.insert(KEEP.into(), Value::Bool(true));
+    }
+}
+
 /// Remove Muistio's hook entries from one event's list. Groups left with no
 /// hooks are dropped. Returns whether anything was removed.
 fn remove_from_event(list: &mut Vec<Value>) -> bool {
@@ -123,13 +194,13 @@ pub fn remove_hooks(settings: &mut Value) {
             && remove_from_event(list)
             && list.is_empty()
         {
-            hooks.remove(&event);
+            hooks.shift_remove(&event);
         }
     }
     if hooks.is_empty()
         && let Some(obj) = settings.as_object_mut()
     {
-        obj.remove("hooks");
+        obj.shift_remove("hooks");
     }
 }
 
@@ -153,15 +224,15 @@ pub fn merge_hooks(settings: &mut Value, ours: &Value) -> Result<()> {
             let Some((gi, hi)) = find_ours(list, group) else {
                 continue;
             };
-            let mut entry = match hi {
-                Some(_) => group["hooks"][0].clone(),
-                None => group.clone(),
+            let new = match hi {
+                Some(_) => &group["hooks"][0],
+                None => group,
             };
-            entry[KEEP] = Value::Bool(true);
-            match hi {
-                Some(hi) => list[gi]["hooks"][hi] = entry,
-                None => list[gi] = entry,
-            }
+            let old = match hi {
+                Some(hi) => &mut list[gi]["hooks"][hi],
+                None => &mut list[gi],
+            };
+            update_entry(old, new);
         }
     }
     remove_hooks(settings);
@@ -183,7 +254,7 @@ pub fn merge_hooks(settings: &mut Value, ours: &Value) -> Result<()> {
         let mut kept = false;
         for g in list.iter_mut() {
             if let Some(o) = g.as_object_mut()
-                && o.remove(KEEP).is_some()
+                && o.shift_remove(KEEP).is_some()
             {
                 kept = true;
             }
@@ -194,7 +265,7 @@ pub fn merge_hooks(settings: &mut Value, ours: &Value) -> Result<()> {
                 .flatten()
             {
                 if let Some(o) = e.as_object_mut()
-                    && o.remove(KEEP).is_some()
+                    && o.shift_remove(KEEP).is_some()
                 {
                     kept = true;
                 }
@@ -221,17 +292,28 @@ fn set_mcp(settings: &mut Value, entry: Option<Value>) -> Result<()> {
         .context("the settings file does not hold a JSON object")?;
     match entry {
         Some(e) => {
-            obj.entry("mcpServers")
+            let servers = obj
+                .entry("mcpServers")
                 .or_insert_with(|| Value::Object(Map::new()))
                 .as_object_mut()
-                .context("\"mcpServers\" is not an object")?
-                .insert("muistio".into(), e);
+                .context("\"mcpServers\" is not an object")?;
+            match servers.get_mut("muistio").and_then(Value::as_object_mut) {
+                // Keep what the owner added (env, a working directory).
+                Some(existing) => {
+                    for (k, v) in e.as_object().into_iter().flatten() {
+                        existing.insert(k.clone(), v.clone());
+                    }
+                }
+                None => {
+                    servers.insert("muistio".into(), e);
+                }
+            }
         }
         None => {
             if let Some(servers) = obj.get_mut("mcpServers").and_then(Value::as_object_mut) {
-                servers.remove("muistio");
+                servers.shift_remove("muistio");
                 if servers.is_empty() {
-                    obj.remove("mcpServers");
+                    obj.shift_remove("mcpServers");
                 }
             }
         }
@@ -265,7 +347,8 @@ fn read_json(path: &Path) -> Result<(Option<String>, Value)> {
         Ok(text) => {
             let v: Value = serde_json::from_str(&text).with_context(|| {
                 format!(
-                    "{} is not valid JSON; fix it by hand, nothing was changed",
+                    "{} is not valid JSON (comments are not supported); nothing was \
+                     changed. Fix it, or add the entries by hand from `muistio hook-config`",
                     path.display()
                 )
             })?;
@@ -294,35 +377,68 @@ fn plan_edit(path: &Path, edit: impl FnOnce(&mut Value) -> Result<()>) -> Result
     })
 }
 
-/// Write one planned change: back up the old file, write a temporary file
-/// next to it, rename it into place.
+/// Write one planned change. A symbolic link is followed: its target is
+/// written, so a dotfiles checkout keeps receiving the change. The first
+/// time Muistio changes a file, the file is copied to
+/// `<file>.muistio-backup`; that copy is never overwritten, so it keeps the
+/// file as it was before Muistio. The new text goes to a temporary file
+/// with the old file's permissions, is flushed to disk, and is renamed
+/// into place; on any failure the temporary file is removed.
 pub fn write_change(change: &FileChange) -> Result<()> {
     let Some(text) = &change.new_text else {
         return Ok(());
     };
-    let path = &change.path;
+    let path = match std::fs::symlink_metadata(&change.path) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(&change.path)
+            .with_context(|| format!("cannot follow the link {}", change.path.display()))?,
+        _ => change.path.clone(),
+    };
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
-    if path.exists() {
-        let backup = backup_path(path);
-        std::fs::copy(path, &backup).with_context(|| {
+    let old = std::fs::metadata(&path).ok();
+    let backup = backup_path(&change.path);
+    if old.is_some() && !backup.exists() {
+        std::fs::copy(&path, &backup).with_context(|| {
             format!("cannot back up {} to {}", path.display(), backup.display())
         })?;
     }
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(".muistio-tmp");
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))?;
+    let write = || -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        if let Some(m) = &old {
+            f.set_permissions(m.permissions())?;
+        }
+        std::io::Write::write_all(&mut f, text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &path)
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("cannot replace {}", path.display()));
+    }
     Ok(())
 }
 
-/// Where [`write_change`] keeps the previous version of `path`.
+/// Where [`write_change`] keeps `path` as it was before Muistio changed it.
 pub fn backup_path(path: &Path) -> PathBuf {
     let mut p = path.as_os_str().to_os_string();
     p.push(".muistio-backup");
     PathBuf::from(p)
+}
+
+/// Whether Claude Code's settings enable the Muistio plugin
+/// (`integrations/claude-code/`), which wires the hooks and the server
+/// itself: an `enabledPlugins` key `muistio@<marketplace>` set to true.
+pub fn plugin_enabled(settings: &Value) -> bool {
+    settings["enabledPlugins"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .any(|(k, v)| k.starts_with("muistio@") && v.as_bool() == Some(true))
 }
 
 /// The file changes `install` makes for `agent` (hooks, and the MCP server
@@ -330,6 +446,13 @@ pub fn backup_path(path: &Path) -> PathBuf {
 pub fn plan_install(agent: Agent, home: &Path, exe: &str, mcp: bool) -> Result<Vec<FileChange>> {
     let ours = crate::agents::config(agent, exe);
     let hooks_path = hooks_file(agent, home);
+    if agent == Agent::Claude && plugin_enabled(&read_json(&hooks_path)?.1) {
+        bail!(
+            "the Muistio plugin is enabled in Claude Code and already wires the hooks and \
+             the MCP server; nothing was changed. Disable the plugin first to let \
+             `muistio install` manage them instead"
+        );
+    }
     let mcp_path = mcp.then(|| mcp_file(agent, home)).flatten();
     if mcp_path.as_deref() == Some(hooks_path.as_path()) {
         let entry = mcp_entry(agent, exe);
@@ -389,6 +512,25 @@ pub fn mcp_cli(agent: Agent, exe: &str, add: bool) -> Option<Vec<String>> {
     }
 }
 
+/// For agents whose MCP servers are managed through their CLI (Claude
+/// Code, Codex): whether `muistio` is registered, and with which program
+/// when that can be read (Claude Code's `~/.claude.json`, user scope).
+pub fn cli_mcp_registration(agent: Agent, home: &Path) -> Option<Option<String>> {
+    match mcp_registered(agent, home) {
+        Some(true) => Some(match agent {
+            Agent::Claude => read_json(&home.join(".claude.json"))
+                .ok()
+                .and_then(|(_, v)| {
+                    v["mcpServers"]["muistio"]["command"]
+                        .as_str()
+                        .map(String::from)
+                }),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
 /// Whether Muistio's hooks for `agent` are in its hooks file, and which
 /// program they run: for `muistio doctor`.
 pub fn installed_hooks(agent: Agent, home: &Path) -> Result<Vec<String>> {
@@ -423,12 +565,24 @@ pub struct Setup {
     pub missing_programs: Vec<String>,
     /// `Some(true)` registered, `Some(false)` not, `None` unknown.
     pub mcp: Option<bool>,
+    /// Claude Code's Muistio plugin is enabled (it wires hooks and server).
+    pub via_plugin: bool,
 }
 
 impl Setup {
     /// Every problem, in words; empty when the setup is sound for `exe`.
     pub fn problems(&self, exe: &str) -> Vec<String> {
         let mut p = Vec::new();
+        if self.via_plugin {
+            if !self.events_found.is_empty() {
+                p.push(
+                    "hooks are both in settings.json and in the Muistio plugin, so each runs \
+                     twice (run `muistio uninstall` to keep the plugin's)"
+                        .to_string(),
+                );
+            }
+            return p;
+        }
         if !self.events_missing.is_empty() {
             p.push(format!(
                 "no hook for {} (run `muistio install --agent {}`)",
@@ -523,7 +677,7 @@ pub fn setups(home: &Path) -> Vec<Setup> {
             let (events_found, events_missing) = expected.into_iter().partition(|e| has(e));
             let mut programs: Vec<String> = commands
                 .iter()
-                .filter_map(|c| hook_program(c).map(str::to_string))
+                .filter_map(|c| hook_command(c).map(|h| h.program))
                 .collect();
             programs.sort();
             programs.dedup();
@@ -539,6 +693,7 @@ pub fn setups(home: &Path) -> Vec<Setup> {
                 programs,
                 missing_programs,
                 mcp: mcp_registered(agent, home),
+                via_plugin: agent == Agent::Claude && plugin_enabled(&settings),
             })
         })
         .collect()
@@ -559,6 +714,8 @@ mod tests {
             "\"C:/Program Files/muistio/muistio.exe\" hook Stop",
             "& 'C:/Program Files/muistio/muistio.exe' hook Stop --agent codex",
             "MUISTIO.EXE hook Stop",
+            "& 'C:/Users/Ann O''Brien/bin/muistio.exe' hook Stop --agent codex",
+            "MUISTIO_BUDGET_SESSIONSTART=0 muistio hook SessionStart",
         ] {
             assert!(is_muistio_hook(yes), "{yes}");
         }
@@ -568,6 +725,8 @@ mod tests {
             "other-tool hook Stop",
             "npx muistio-like hook Stop",
             "echo muistio hook Stop",
+            "muistio hook Stop | tee -a ~/stop.log",
+            "muistio hook Stop extra",
             "",
         ] {
             assert!(!is_muistio_hook(no), "{no}");
@@ -755,6 +914,159 @@ mod tests {
         std::fs::remove_file(&exe).unwrap();
         let p = setups(home.path())[0].problems(&exe);
         assert!(p.iter().any(|m| m.contains("does not exist")), "{p:?}");
+    }
+
+    #[test]
+    fn a_quoted_path_with_an_apostrophe_is_read_whole() {
+        let c = "& 'C:/Users/Ann O''Brien/bin/muistio.exe' hook Stop --agent codex";
+        assert_eq!(
+            hook_command(c).unwrap().program,
+            "C:/Users/Ann O'Brien/bin/muistio.exe"
+        );
+        // Installing twice for such a path adds one set of hooks, not two.
+        let home = tempfile::tempdir().unwrap();
+        let exe = "C:/Users/Ann O'Brien/bin/muistio.exe";
+        for _ in 0..2 {
+            for ch in plan_install(Agent::Codex, home.path(), exe, false).unwrap() {
+                write_change(&ch).unwrap();
+            }
+        }
+        assert_eq!(installed_hooks(Agent::Codex, home.path()).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn order_of_keys_and_events_survives_install_and_uninstall() {
+        let home = tempfile::tempdir().unwrap();
+        let path = hooks_file(Agent::Claude, home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"theme":"t","hooks":{"Stop":[{"hooks":[{"type":"command","command":"muistio hook Stop"}]}],"Notification":[],"PostToolUse":[],"PreCompact":[]},"model":"m","permissions":{},"env":{}}"#,
+        )
+        .unwrap();
+        for c in plan_install(Agent::Claude, home.path(), EXE, false).unwrap() {
+            write_change(&c).unwrap();
+        }
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["theme", "hooks", "model", "permissions", "env"]);
+        for c in plan_uninstall(Agent::Claude, home.path(), false).unwrap() {
+            write_change(&c).unwrap();
+        }
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["theme", "hooks", "model", "permissions", "env"]);
+        let events: Vec<&String> = v["hooks"].as_object().unwrap().keys().collect();
+        assert_eq!(events, ["Notification", "PostToolUse", "PreCompact"]);
+    }
+
+    #[test]
+    fn a_reinstall_keeps_the_owners_additions() {
+        let home = tempfile::tempdir().unwrap();
+        let path = hooks_file(Agent::Claude, home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"MUISTIO_BUDGET_SESSIONSTART=800 /old/muistio hook SessionStart","timeout":7,"statusMessage":"memory"}]}]}}"#,
+        )
+        .unwrap();
+        for c in plan_install(Agent::Claude, home.path(), EXE, false).unwrap() {
+            write_change(&c).unwrap();
+        }
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let h = &v["hooks"]["SessionStart"][0]["hooks"][0];
+        assert_eq!(
+            h["command"],
+            format!("MUISTIO_BUDGET_SESSIONSTART=800 {EXE} hook SessionStart")
+        );
+        assert_eq!(
+            (h["timeout"].as_i64(), h["statusMessage"].as_str()),
+            (Some(7), Some("memory"))
+        );
+        assert_eq!(v["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
+
+        // MCP entries in a file keep their env.
+        let mcp = home.path().join(".cursor").join("mcp.json");
+        std::fs::create_dir_all(mcp.parent().unwrap()).unwrap();
+        std::fs::write(
+            &mcp,
+            r#"{"mcpServers":{"muistio":{"command":"/old","args":["mcp"],"env":{"MUISTIO_DB":"/data/m.db"}}}}"#,
+        )
+        .unwrap();
+        for c in plan_install(Agent::Cursor, home.path(), EXE, true).unwrap() {
+            write_change(&c).unwrap();
+        }
+        let m: Value = serde_json::from_str(&std::fs::read_to_string(&mcp).unwrap()).unwrap();
+        assert_eq!(m["mcpServers"]["muistio"]["command"], EXE);
+        assert_eq!(
+            m["mcpServers"]["muistio"]["env"]["MUISTIO_DB"],
+            "/data/m.db"
+        );
+    }
+
+    #[test]
+    fn the_backup_keeps_the_file_from_before_muistio() {
+        let home = tempfile::tempdir().unwrap();
+        let path = hooks_file(Agent::Claude, home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"theme":"original"}"#).unwrap();
+        for exe in ["/a/muistio", "/b/muistio"] {
+            for c in plan_install(Agent::Claude, home.path(), exe, false).unwrap() {
+                write_change(&c).unwrap();
+            }
+        }
+        for c in plan_uninstall(Agent::Claude, home.path(), false).unwrap() {
+            write_change(&c).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(backup_path(&path)).unwrap(),
+            r#"{"theme":"original"}"#
+        );
+        assert!(!path.with_extension("json.muistio-tmp").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_is_written_through_the_link_with_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let dotfiles = home.path().join("dotfiles");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        let target = dotfiles.join("settings.json");
+        std::fs::write(&target, "{}").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let path = hooks_file(Agent::Claude, home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        for c in plan_install(Agent::Claude, home.path(), EXE, false).unwrap() {
+            write_change(&c).unwrap();
+        }
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            std::fs::read_to_string(&target)
+                .unwrap()
+                .contains("hook Stop")
+        );
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn the_plugin_is_respected() {
+        let home = tempfile::tempdir().unwrap();
+        let path = hooks_file(Agent::Claude, home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"enabledPlugins":{"muistio@local":true}}"#).unwrap();
+        let err = plan_install(Agent::Claude, home.path(), EXE, true).unwrap_err();
+        assert!(format!("{err:#}").contains("plugin"), "{err:#}");
+        let s = &setups(home.path())[0];
+        assert!(s.via_plugin);
+        assert!(s.problems(EXE).is_empty(), "{:?}", s.problems(EXE));
     }
 
     #[test]
