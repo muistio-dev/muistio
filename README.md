@@ -6,14 +6,16 @@
 
 ## Status
 
-**Phase 2, working prototype. Not released; not yet used day to day.**
+**Version 0.1.0, not released yet.** Its author has used it every day since 2026-12-17, on Windows with Claude Code. The tests also pass on Linux. macOS has not been tested yet: the first release waits for the macOS CI job (see the release gates below).
 
-Works and is tested (206 tests, plus an opt-in latency measurement):
+Works and is tested (218 tests, plus an opt-in latency measurement):
+
+- Setup: `muistio install` adds the hooks and the MCP server to Claude Code (or `--agent codex|gemini|cursor`) and keeps everything else in the settings file; `muistio uninstall` removes them; `muistio doctor` checks them.
 
 - Store, search and CLI: `remember`, `alias`, `search`, `show`, `list`, `forget`, `verify`, `suggestions`, `approve`, `reject`, `import`, `eval`, `doctor`, `merge`, `retire`.
 - Anchors: file spans, whole files, commits, symbols (checked); URLs (stored only, no network). `verify` follows files renamed in git.
 - Claude Code hooks: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `Stop`, with budgets and an injection log that records which injections turned out useful.
-- MCP server over stdio: `search`, `remember`, `forget`, `verify`, `show`.
+- MCP server over stdio: `search`, `remember`, `show`, `timeline`, `worklog`, `forget`, `verify`.
 - Import of Claude Code auto-memory directories (`MEMORY.md` + one note per file), idempotent. Each note's file name (`deploy-checklist.md` -> `deploy checklist`) and its link text in `MEMORY.md` become aliases; aliases you add yourself are kept on every re-import.
 - Cross-language search through a small curated lexicon (English, Finnish and Turkish throughout; German, French, Spanish, Portuguese, Italian, Russian, Chinese and Japanese for the common business and software concepts), plus per-memory aliases. Filler and request words are dropped in all of these languages.
 - `doctor` lists near-duplicates, contradiction candidates and retirement candidates; it changes nothing. `merge` and `retire` act on them.
@@ -48,6 +50,8 @@ The first two columns were measured back to back; timings on this machine vary b
 
 **Release gates**, as restated on 2026-12-18:
 
+- **Platforms:** the CI jobs pass on Linux, macOS and Windows, and on the minimum supported Rust. Status: Windows and Linux pass locally; macOS has never run (CI starts when the repository is public).
+
 - **Latency:** the work inside a hook, as `muistio eval` measures it in process (`--max-p95-ms`), has a p95 under 30 ms per hook. Wall-clock time from spawn to exit is not the gate, as it is mostly the operating system starting a process (see above). Status: met on the synthetic and multilingual sets (`UserPromptSubmit` p95 3 ms and 2 ms) and on a private store of a few hundred notes (under 10 ms). On a private store of about 6,000 memories (not in the repository), met on an idle machine and sensitive to load: on 2026-12-18, with other test suites running, the prompts of both sets measured `UserPromptSubmit` p95 39 to 64 ms over three runs (`search` 23 to 28 ms, `SessionStart` 7 ms); after a restart, the same binary on the same prompts measured 7.5 to 9.2 ms over five runs on an idle machine (`search` 3.8 to 4.5 ms, `SessionStart` 1.4 ms) and 14.8 to 18.2 ms over three runs while Docker Desktop was starting.
 - **Size:** 10,000 memories holding about 23.5 MB of text (title, body and aliases; 2,350 bytes a memory, the profile of that store) take under 50 MB on disk, not counting the usage log. Status: 30.8 MB measured on that store (with a small log), 48.5 MB projected at 10,000; met by a small margin, by projection.
 - **Usage log**, bounded on its own: 154 bytes on disk per injection with its indexes (measured over 100,000 rows), kept for 90 days, older sessions folded into a per-memory summary (see Design). At 1,000 injections a day that is about 14 MB, which would take the store above over 50 MB. Size grows with text volume, about 2 bytes on disk per byte of text, so a store of longer notes needs proportionally more.
@@ -74,6 +78,20 @@ Muistio is built around three rules:
 2. **Anchor to the source.** Each memory can point at what it was learned from (a file span, a commit, a symbol, a URL) with a fingerprint. When the source changes, the memory is marked *suspect* instead of being served as fact.
 3. **Stay within a budget.** Memory enters the context only within a fixed token budget, and only above a relevance threshold. If nothing is relevant, nothing is injected.
 
+## Install
+
+From a release (once published): download the archive for your platform from the GitHub releases page, put `muistio` (`muistio.exe` on Windows) somewhere on your `PATH`, then:
+
+```sh
+muistio install            # hooks + MCP server for Claude Code; --agent codex|gemini|cursor for the others
+muistio install --dry-run  # show what would change first
+muistio doctor             # check the database and the setup
+```
+
+From source, with Rust 1.88 or newer: `cargo install --git https://github.com/Ozdemir-Ates/muistio --locked`, then `muistio install`.
+
+`install` changes only Muistio's own entries in the agent's settings file and keeps everything else, in its order; the file's previous version is kept as `<file>.muistio-backup`. Running it again (after an upgrade, say) updates the entries in place. `muistio uninstall` removes them and the MCP registration; the database (`~/.muistio/muistio.db`) is kept.
+
 ## Usage
 
 ```sh
@@ -97,7 +115,7 @@ Memories belong to the current project (the nearest directory with `.git`) unles
 
 ### Claude Code
 
-`integrations/claude-code/` is a sample plugin: `hooks/hooks.json` wires the four hooks, `.mcp.json` the MCP server. Both expect `muistio` on `PATH`.
+`muistio install` sets up the four hooks and the MCP server. `integrations/claude-code/` is the same as a plugin: `hooks/hooks.json` wires the four hooks, `.mcp.json` the MCP server; both expect `muistio` on `PATH`.
 
 - **SessionStart** injects the owner's top rules and decisions, and the facts they indexed, as one line each (default budget 1 500 tokens).
 - **UserPromptSubmit** injects memories relevant to the prompt (600 tokens, relevance threshold 3.0), each at most once per session.
@@ -113,6 +131,7 @@ Budgets and thresholds can be changed per hook: `MUISTIO_BUDGET_SESSIONSTART=0` 
 - **Secrets and private text:** the gate removes `<private>…</private>` blocks (an unclosed tag removes the rest of the text) and replaces credentials with `[REDACTED:<kind>]` before anything is stored, on every path: CLI, MCP, import, suggestions. Covered: provider tokens by prefix (Anthropic, OpenAI, GitHub, GitLab, Slack, Stripe, Google, AWS key ids), JWTs, PEM private keys, passwords in URLs, and values assigned to secret-named keys (`password=…`, `"api_key": "…"`; an unquoted value must have a digit or symbol, so prose and code references such as `apiKey = cred.apiKey` stay). Always on. `muistio scrub` lists rows stored before redaction existed, `--apply` rewrites them; `doctor` counts them.
 - **Context, not session:** a memory is not injected twice into the same context. A subagent shares its parent's session id but not its context, so hooks key on `session/agent_id`. After `SessionStart` with source `compact` or `clear`, earlier injections no longer count as seen and may be injected again; `resume` keeps them (the transcript still has them). Usage counts sessions, not subagents.
 - **Progressive disclosure:** `search` returns an index: one line per memory with the estimated tokens of opening it in full, and an excerpt only when the body says more than the title. `show` opens one; `timeline <id>` lists the memories written just before and after it (same scope, oldest first). The same three are MCP tools.
+- **Upgrades:** before a new version changes the schema of an existing store, it copies the store whole (`VACUUM INTO`, WAL included) to `muistio.db.v<old version>.bak` next to it. If the copy cannot be written the upgrade does not run and the store is left as it was. The newest three backups are kept.
 - **Export and restore:** `muistio export [-o file] [--retired]` writes every memory as versioned JSON (`format: muistio-export`, private text and secrets removed); `muistio restore <file> [--dry-run]` writes them back through the gate, keeps suspect and retired status, and skips memories already present (same source key, or same kind, title and project), so it can be run again. A byte-for-byte backup is a copy of the database file.
 - **Importing from claude-mem:** `muistio import-claude-mem` reads `~/.claude-mem/claude-mem.db` read-only and takes only durable observation types (default `decision,gotcha`) as *events*: searchable, injected for a prompt only when nothing the owner wrote matches better, never in the session-start set. The project is the git root of the observation's session directory; source keys `claude-mem:obs:<id>` make a second run add only new ones. `--types`, `--kind`, `--limit`, `--dry-run`.
 - **Projects:** a project is the nearest git root above the working directory. A linked worktree (`git worktree add`) counts as its main repository, so it shares that project's memories; `MUISTIO_ISOLATE_WORKTREES=1` keeps worktrees apart. Submodules are projects of their own. Two folders with the same name are different projects (the key is the full path).
