@@ -1185,7 +1185,89 @@ fn insert_anchors(conn: &Connection, memory_id: i64, anchors: &[NewAnchor]) -> R
     Ok(())
 }
 
+/// Upgrade backups kept next to a store: the newest this many.
+const UPGRADE_BACKUPS_KEPT: usize = 3;
+
+/// The backup of a store at `db` taken before it was upgraded from `version`.
+pub fn upgrade_backup_path(db: &Path, version: usize) -> std::path::PathBuf {
+    let mut name = db.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".v{version}.bak"));
+    db.with_file_name(name)
+}
+
+/// Before an existing file store is upgraded, copy it whole (WAL included)
+/// with `VACUUM INTO` to `<file>.v<version>.bak`. An upgrade that cannot
+/// write its backup does not run: a failed migration must never leave a
+/// store without a copy of what it was. A backup already present for the
+/// same version is kept (an earlier attempt took it). Only the newest
+/// [`UPGRADE_BACKUPS_KEPT`] backups are kept.
+fn backup_before_upgrade(
+    conn: &Connection,
+    version: usize,
+    backup_path: fn(&Path, usize) -> std::path::PathBuf,
+) -> Result<()> {
+    let Some(db) = conn.path().filter(|p| !p.is_empty()).map(Path::new) else {
+        return Ok(()); // in memory: nothing to lose on disk
+    };
+    let backup = backup_path(db, version);
+    if !backup.exists() {
+        conn.execute("VACUUM INTO ?1", [backup.to_string_lossy()])
+            .with_context(|| {
+                format!(
+                    "cannot back up {} to {} before upgrading it from schema v{version}; \
+                     the store was not changed",
+                    db.display(),
+                    backup.display()
+                )
+            })?;
+        crate::paths::log_line(&format!(
+            "upgrade: backed up schema v{version} to {}",
+            backup.display()
+        ));
+    }
+    prune_upgrade_backups(db);
+    Ok(())
+}
+
+/// Remove all but the newest [`UPGRADE_BACKUPS_KEPT`] upgrade backups of `db`
+/// (by schema version). Failures are logged, never fatal.
+fn prune_upgrade_backups(db: &Path) {
+    let (Some(dir), Some(name)) = (db.parent(), db.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let prefix = format!("{name}.v");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut found: Vec<(usize, std::path::PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let file = e.file_name().into_string().ok()?;
+            let v = file.strip_prefix(&prefix)?.strip_suffix(".bak")?;
+            Some((v.parse().ok()?, e.path()))
+        })
+        .collect();
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    for (_, old) in found.into_iter().skip(UPGRADE_BACKUPS_KEPT) {
+        if let Err(e) = std::fs::remove_file(&old) {
+            crate::paths::log_line(&format!("upgrade: cannot remove {}: {e}", old.display()));
+        }
+    }
+}
+
 fn migrate(conn: &mut Connection) -> Result<()> {
+    migrate_with(conn, upgrade_backup_path)
+}
+
+fn migrate_with(
+    conn: &mut Connection,
+    backup_path: fn(&Path, usize) -> std::path::PathBuf,
+) -> Result<()> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let current = current as usize;
     anyhow::ensure!(
@@ -1193,6 +1275,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         "database schema v{current} is newer than this muistio (knows v{}); upgrade muistio",
         MIGRATIONS.len()
     );
+    if current > 0 && current < MIGRATIONS.len() {
+        backup_before_upgrade(conn, current, backup_path)?;
+    }
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current) {
         let tx = conn.transaction()?;
         tx.execute_batch(sql)
@@ -1214,6 +1299,101 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file store at schema `version` holding `rows` memories.
+    fn old_store(path: &Path, version: usize, rows: usize) {
+        let conn = Connection::open(path).unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(version).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
+        }
+        for i in 0..rows {
+            conn.execute(
+                "INSERT INTO memory (kind, origin, title, body) VALUES ('fact', 'manual', ?1, 'b')",
+                [format!("Note {i}")],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn an_upgrade_backs_up_the_old_store_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        old_store(&path, 9, 5);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), MIGRATIONS.len());
+        let backup = upgrade_backup_path(&path, 9);
+        let copy = Connection::open(&backup).unwrap();
+        let v: i64 = copy
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        let n: i64 = copy
+            .query_row("SELECT count(*) FROM memory", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((v, n), (9, 5), "the backup is the store as it was");
+        drop(store);
+        // Opening a current store again takes no new backup.
+        let _ = Store::open(&path).unwrap();
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".bak")
+            })
+            .count();
+        assert_eq!(backups, 1);
+    }
+
+    #[test]
+    fn an_upgrade_that_cannot_back_up_does_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        old_store(&path, 9, 2);
+        // A backup path in a folder that does not exist: VACUUM INTO fails.
+        fn unwritable(db: &Path, _: usize) -> std::path::PathBuf {
+            db.with_file_name("no-such-folder").join("m.db.v9.bak")
+        }
+        let mut conn = Connection::open(&path).unwrap();
+        let err = migrate_with(&mut conn, unwritable).expect_err("the upgrade must refuse");
+        assert!(format!("{err:#}").contains("cannot back up"), "{err:#}");
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM memory", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((v, n), (9, 2), "the store was not changed");
+    }
+
+    #[test]
+    fn only_the_newest_upgrade_backups_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        for v in 1..=5 {
+            std::fs::write(upgrade_backup_path(&path, v), "old").unwrap();
+        }
+        std::fs::write(dir.path().join("other.db.v1.bak"), "not ours").unwrap();
+        prune_upgrade_backups(&path);
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "m.db.v3.bak",
+                "m.db.v4.bak",
+                "m.db.v5.bak",
+                "other.db.v1.bak"
+            ]
+        );
+    }
 
     #[test]
     fn upgrading_slims_memory_hot_and_frees_the_old_pages() {
