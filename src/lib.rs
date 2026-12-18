@@ -17,6 +17,7 @@ pub mod gate;
 pub mod hook;
 pub mod import;
 pub mod inject;
+pub mod install;
 pub mod lexicon;
 pub mod mcp;
 pub mod model;

@@ -146,6 +146,34 @@ pub enum Command {
     /// Print the hook configuration to add for an agent (claude, codex,
     /// gemini, cursor), and where it goes. Changes no file.
     HookConfig { agent: crate::agents::Agent },
+    /// Add Muistio's hooks and MCP server to an agent's configuration
+    /// (Claude Code by default). Other settings are kept; a changed file is
+    /// first copied to `<file>.muistio-backup`. Running it again changes
+    /// nothing.
+    Install {
+        /// claude, codex, gemini or cursor.
+        #[arg(long, default_value = "claude")]
+        agent: crate::agents::Agent,
+        /// Show what would change; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Leave the MCP server out.
+        #[arg(long)]
+        no_mcp: bool,
+    },
+    /// Remove Muistio's hooks and MCP server from an agent's configuration.
+    /// The database is kept.
+    Uninstall {
+        /// claude, codex, gemini or cursor.
+        #[arg(long, default_value = "claude")]
+        agent: crate::agents::Agent,
+        /// Show what would change; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Leave the MCP server registration alone.
+        #[arg(long)]
+        no_mcp: bool,
+    },
     /// One line for Claude Code's status line (session JSON on stdin):
     /// memories shown and used in this session, files edited, lessons to
     /// review. Prints nothing on any error.

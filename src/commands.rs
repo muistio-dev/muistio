@@ -127,6 +127,119 @@ fn open_in_browser(target: &str) -> bool {
     status.is_ok_and(|s| s.success())
 }
 
+/// This program's path as hooks should call it: forward slashes, without
+/// Windows' `\\?\` prefix.
+fn this_program() -> Result<String> {
+    Ok(std::env::current_exe()?
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/"))
+}
+
+/// `muistio install` / `muistio uninstall`.
+fn install_command(
+    agent: crate::agents::Agent,
+    dry_run: bool,
+    mcp: bool,
+    add: bool,
+    out: &mut dyn Write,
+) -> Result<ExitCode> {
+    use crate::install;
+    let home = std::env::home_dir().context("cannot find the home directory")?;
+    let exe = this_program()?;
+    if add && (exe.contains("/target/debug/") || exe.contains("/target/release/")) {
+        writeln!(
+            out,
+            "warning: {exe} is a build output; hooks will break when it is rebuilt or \
+             cleaned. Install from a stable place (cargo install, or a release binary)."
+        )?;
+    }
+    let changes = if add {
+        install::plan_install(agent, &home, &exe, mcp)?
+    } else {
+        install::plan_uninstall(agent, &home, mcp)?
+    };
+    let verb = if dry_run { "would change" } else { "changed" };
+    let mut changed = 0;
+    for change in &changes {
+        match &change.new_text {
+            None => writeln!(out, "unchanged {}", change.path.display())?,
+            Some(text) => {
+                changed += 1;
+                if dry_run {
+                    writeln!(out, "{verb} {}:\n{text}", change.path.display())?;
+                } else {
+                    install::write_change(change)?;
+                    writeln!(
+                        out,
+                        "{verb} {} (previous version: {})",
+                        change.path.display(),
+                        install::backup_path(&change.path).display()
+                    )?;
+                }
+            }
+        }
+    }
+    if mcp && let Some(argv) = install::mcp_cli(agent, &exe, add) {
+        let shown = argv.join(" ");
+        if dry_run {
+            writeln!(out, "would run: {shown}")?;
+        } else {
+            // Re-adding replaces an older registration (another path).
+            if add && let Some(rm) = install::mcp_cli(agent, &exe, false) {
+                let _ = run_quiet(&rm);
+            }
+            match run_quiet(&argv) {
+                Ok(true) => writeln!(out, "ran: {shown}")?,
+                Ok(false) if !add => writeln!(out, "no MCP server to remove ({shown} found none)")?,
+                Ok(false) => writeln!(
+                    out,
+                    "failed: {shown}\nrun it yourself to register the MCP server"
+                )?,
+                Err(_) => writeln!(
+                    out,
+                    "{} is not on PATH; run this yourself to {} the MCP server:\n  {shown}",
+                    argv[0],
+                    if add { "register" } else { "remove" }
+                )?,
+            }
+        }
+    }
+    if add && !dry_run {
+        writeln!(
+            out,
+            "{} hooks for {agent} point at {exe}. Start a new session to load them; \
+             `muistio doctor` checks the setup.",
+            if changed == 0 {
+                "Already installed:"
+            } else {
+                "Installed:"
+            }
+        )?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Run a command with its output discarded; whether it succeeded, or an
+/// error when it cannot be started (not on PATH).
+fn run_quiet(argv: &[String]) -> std::io::Result<bool> {
+    // `claude` and `codex` are npm shims (.cmd) on Windows: run them
+    // through cmd so PATHEXT applies.
+    let mut cmd = if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.arg("/C").arg(&argv[0]);
+        c
+    } else {
+        std::process::Command::new(&argv[0])
+    };
+    cmd.args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+}
+
 pub fn run(cli: Cli, out: &mut dyn Write) -> Result<ExitCode> {
     // Hooks handle every error themselves (log, exit 0): resolve nothing here.
     if let Command::Statusline = &cli.command {
@@ -144,6 +257,19 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<ExitCode> {
             &mut std::io::stdin().lock(),
             out,
         ));
+    }
+    match cli.command {
+        Command::Install {
+            agent,
+            dry_run,
+            no_mcp,
+        } => return install_command(agent, dry_run, !no_mcp, true, out),
+        Command::Uninstall {
+            agent,
+            dry_run,
+            no_mcp,
+        } => return install_command(agent, dry_run, !no_mcp, false, out),
+        _ => {}
     }
     let db_path = paths::database_path(cli.db.as_deref())?;
     match cli.command {
@@ -516,10 +642,7 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::HookConfig { agent } => {
-            let exe = std::env::current_exe()?
-                .to_string_lossy()
-                .trim_start_matches(r"\\?\")
-                .replace('\\', "/");
+            let exe = this_program()?;
             writeln!(
                 out,
                 "{}",
@@ -645,7 +768,10 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Hook { .. } | Command::Statusline => unreachable!("handled above"),
+        Command::Hook { .. }
+        | Command::Statusline
+        | Command::Install { .. }
+        | Command::Uninstall { .. } => unreachable!("handled above"),
         Command::Mcp => {
             crate::mcp::serve(&db_path)?;
             Ok(ExitCode::SUCCESS)

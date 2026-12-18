@@ -639,3 +639,44 @@ fn serve_answers_on_loopback_with_the_launch_token_only() {
     assert!(!refused.contains("Panel test memory"));
     assert!(rebound.starts_with("HTTP/1.1 403"), "{rebound}");
 }
+
+#[test]
+fn install_then_uninstall_in_a_fresh_home() {
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("m.db");
+    let run = |args: &[&str]| {
+        stdout(
+            muistio(&db)
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .args(args),
+        )
+    };
+    let settings = home.path().join(".claude").join("settings.json");
+
+    let dry = run(&["install", "--no-mcp", "--dry-run"]);
+    assert!(dry.contains("would change"), "{dry}");
+    assert!(!settings.exists(), "a dry run writes nothing");
+
+    let first = run(&["install", "--no-mcp"]);
+    assert!(first.contains("Installed:"), "{first}");
+    let text = std::fs::read_to_string(&settings).unwrap();
+    for event in ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"] {
+        assert!(text.contains(&format!("hook {event}")), "{text}");
+    }
+
+    let second = run(&["install", "--no-mcp"]);
+    assert!(
+        second.contains("unchanged") && second.contains("Already installed:"),
+        "{second}"
+    );
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), text);
+
+    run(&["uninstall", "--no-mcp"]);
+    let after = std::fs::read_to_string(&settings).unwrap();
+    assert!(!after.contains("hook "), "{after}");
+    assert!(
+        !db.exists(),
+        "install and uninstall never open the database"
+    );
+}
