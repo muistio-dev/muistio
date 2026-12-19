@@ -110,49 +110,149 @@ pub fn live_page() -> String {
         .replace("__DATA__", "null")
 }
 
-/// The page's style sheet.
-pub const STYLE: &str = r#":root { --bg:#fbfaf8; --fg:#1d1d1b; --muted:#6b6862; --line:#e4e1db; --chip:#efece6; --warn:#9a5b00; --off:#9c9890; }
-@media (prefers-color-scheme: dark) { :root { --bg:#161615; --fg:#e8e6e1; --muted:#9a968e; --line:#2c2b28; --chip:#24231f; --warn:#e0a24a; --off:#6d6a63; } }
+/// The page's style sheet. Colours are Muistio's: cobalt, highlighter
+/// yellow, ink and paper; one colour per kind of memory.
+pub const STYLE: &str = r##":root {
+  --paper:#f4f3ee; --card:#ffffff; --ink:#0b0d1a; --fg:#14172b; --muted:#5f6480; --faint:#8a8fa8;
+  --line:#e3e2dc; --line2:#d6d5cd; --cobalt:#2233e6; --cobalt-soft:#e8ebff; --hl:#ffe14d; --hl-soft:#fff6c2;
+  --rule:#2233e6; --decision:#7a3cf0; --fact:#0e8a74; --event:#b8641a;
+  --ok:#14915b; --warn:#b45309; --warn-soft:#fff1dc; --bad:#c62f3b;
+  --bar:#0b0d1a; --bar-fg:#ffffff; --bar-muted:#a9adbf; --shadow:0 1px 2px rgba(11,13,26,.06), 0 1px 1px rgba(11,13,26,.04);
+}
+@media (prefers-color-scheme: dark) { :root {
+  --paper:#0b0d1a; --card:#12152a; --fg:#e8ebff; --muted:#a9adbf; --faint:#7d83a3; --line:#22263a; --line2:#2d3250;
+  --cobalt:#7d8cff; --cobalt-soft:#1a2050; --hl-soft:#3b3a2a; --rule:#7d8cff; --decision:#b38cff; --fact:#3fcfb0; --event:#f0a35e;
+  --ok:#3ccf8e; --warn:#f0a35e; --warn-soft:#3a2a14; --bad:#ff6b76; --bar:#060714; --shadow:none;
+} }
 * { box-sizing:border-box; }
-body { margin:0; font:14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--fg); }
-header { position:sticky; top:0; background:var(--bg); border-bottom:1px solid var(--line); padding:10px 16px; display:flex; gap:8px; flex-wrap:wrap; align-items:center; z-index:1; }
-header strong { margin-right:8px; }
-input, select { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:5px 8px; }
-input[type=search] { flex:1 1 240px; min-width:0; }
-main { padding:8px 16px 40px; max-width:1100px; }
-.count { color:var(--muted); margin:6px 0 10px; }
-details { border-bottom:1px solid var(--line); padding:6px 0; }
-summary { cursor:pointer; display:flex; gap:8px; align-items:baseline; list-style:none; }
+html { -webkit-text-size-adjust:100%; }
+body { margin:0; font:14px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", sans-serif; background:var(--paper); color:var(--fg); }
+.mono, .id, .when, code, pre { font-family:ui-monospace, "Cascadia Mono", "SF Mono", Consolas, monospace; }
+.bar { background:var(--bar); color:var(--bar-fg); }
+.bar-in { max-width:1180px; margin:0 auto; padding:10px 20px; display:flex; align-items:center; gap:12px; }
+.brand { display:flex; align-items:center; gap:10px; font-weight:650; font-size:16px; letter-spacing:.01em; }
+.brand svg { display:block; }
+.brand small { color:var(--bar-muted); font-weight:400; font-size:13px; }
+.conn { margin-left:auto; display:inline-flex; align-items:center; gap:7px; font-size:12.5px; color:var(--bar-muted); border:1px solid #2a2e48; border-radius:999px; padding:3px 10px 3px 8px; }
+.conn i { width:8px; height:8px; border-radius:50%; background:var(--faint); }
+.conn.on i { background:#3ccf8e; box-shadow:0 0 0 3px rgba(60,207,142,.18); }
+.conn.off i { background:#ff6b76; }
+.wrap { max-width:1180px; margin:0 auto; padding:0 20px; }
+#notice:not(:empty) { margin:14px 0 0; padding:9px 12px; border-radius:8px; background:var(--warn-soft); color:var(--warn); font-size:13px; }
+.stats { display:grid; grid-template-columns:repeat(5, minmax(0,1fr)); gap:10px; margin:18px 0 10px; }
+.stat { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 14px; box-shadow:var(--shadow); text-align:left; font:inherit; color:inherit; cursor:pointer; }
+.stats.four { grid-template-columns:repeat(4, minmax(0,1fr)); }
+.stat:hover { border-color:var(--line2); }
+.stat.sel { border-color:var(--cobalt); box-shadow:0 0 0 1px var(--cobalt); }
+.stat b { display:block; font-size:22px; line-height:1.2; font-weight:650; font-variant-numeric:tabular-nums; }
+.stat span { font-size:12.5px; color:var(--muted); }
+.stat.attn { background:var(--hl-soft); border-color:#e8cf3a; }
+.stat.plain { cursor:default; }
+.mix { display:flex; height:6px; border-radius:99px; overflow:hidden; background:var(--line); margin:0 0 6px; }
+.mix i { display:block; height:100%; }
+.legend { display:flex; flex-wrap:wrap; gap:4px 16px; font-size:12px; color:var(--muted); margin-bottom:16px; }
+.dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; vertical-align:1px; }
+.k-rule { --k:var(--rule); } .k-decision { --k:var(--decision); } .k-fact { --k:var(--fact); } .k-event { --k:var(--event); }
+.dot, .mix i { background:var(--k, var(--faint)); }
+.tools { position:sticky; top:0; z-index:2; background:var(--paper); padding:10px 0; border-bottom:1px solid var(--line); display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+.search { position:relative; flex:1 1 280px; min-width:0; }
+.search svg { position:absolute; left:10px; top:50%; transform:translateY(-50%); color:var(--faint); pointer-events:none; }
+input, select { font:inherit; color:inherit; background:var(--card); border:1px solid var(--line2); border-radius:8px; padding:7px 10px; }
+input[type=search] { width:100%; padding-left:32px; }
+input:focus, select:focus, button:focus-visible { outline:2px solid var(--cobalt); outline-offset:1px; }
+.pills { display:flex; flex-wrap:wrap; gap:6px; }
+.pill { font:inherit; font-size:13px; color:var(--fg); background:var(--card); border:1px solid var(--line2); border-radius:999px; padding:4px 11px; cursor:pointer; display:inline-flex; align-items:center; }
+.pill em { font-style:normal; color:var(--faint); margin-left:6px; font-variant-numeric:tabular-nums; }
+.pill.sel { background:var(--ink); color:#fff; border-color:var(--ink); }
+.pill.sel em { color:#a9adbf; }
+@media (prefers-color-scheme: dark) { .pill.sel { background:var(--cobalt); border-color:var(--cobalt); color:#0b0d1a; } .pill.sel em { color:#1a2050; } }
+.count { color:var(--muted); font-size:12.5px; margin:12px 0 8px; }
+#list { background:var(--card); border:1px solid var(--line); border-radius:12px; overflow:hidden; box-shadow:var(--shadow); }
+details { border-top:1px solid var(--line); position:relative; }
+details:first-child { border-top:0; }
+details::before { content:""; position:absolute; left:0; top:0; bottom:0; width:3px; background:var(--k, var(--faint)); opacity:.85; }
+summary { cursor:pointer; display:flex; gap:10px; align-items:center; list-style:none; padding:9px 14px 9px 16px; }
 summary::-webkit-details-marker { display:none; }
-.id { color:var(--muted); font-variant-numeric:tabular-nums; min-width:3.5em; }
-.chip { background:var(--chip); border-radius:4px; padding:0 6px; font-size:12px; color:var(--muted); white-space:nowrap; }
-.suspect { color:var(--warn); }
-.retired .t { color:var(--off); text-decoration:line-through; }
-.t { flex:1; min-width:0; }
-.meta { color:var(--muted); font-size:12px; margin:6px 0 4px 3.5em; }
-pre { white-space:pre-wrap; word-break:break-word; margin:6px 0 6px 3.5em; max-height:60vh; overflow:auto; border-left:2px solid var(--line); padding-left:10px; font:13px/1.5 ui-monospace, Consolas, monospace; }
-h2 { font-size:15px; margin:28px 0 8px; }
-.session { border-bottom:1px solid var(--line); padding:6px 0; }
-.session .when { color:var(--muted); font-variant-numeric:tabular-nums; }
-button { font:inherit; color:inherit; background:var(--chip); border:1px solid var(--line); border-radius:6px; padding:3px 10px; cursor:pointer; }
-button.go { border-color:var(--fg); }
-.actions { margin:6px 0 4px 3.5em; display:flex; gap:8px; }
-.suggestion { border-bottom:1px solid var(--line); padding:8px 0; }
-#notice { color:var(--warn); }
-"#;
+summary:hover { background:var(--paper); }
+details[open] > summary { background:var(--cobalt-soft); }
+.id { color:var(--faint); font-size:12px; min-width:3.2em; font-variant-numeric:tabular-nums; }
+.kind { font-size:11.5px; font-weight:600; color:var(--k); background:color-mix(in srgb, var(--k) 12%, transparent); border-radius:5px; padding:1px 7px; text-transform:capitalize; white-space:nowrap; }
+.flag { font-size:11px; font-weight:650; letter-spacing:.04em; color:var(--warn); background:var(--warn-soft); border-radius:5px; padding:1px 6px; }
+.t { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.retired .t { color:var(--faint); text-decoration:line-through; text-decoration-color:var(--line2); }
+.proj { font-size:12px; color:var(--muted); white-space:nowrap; max-width:160px; overflow:hidden; text-overflow:ellipsis; }
+.uses { font-size:12px; color:var(--muted); white-space:nowrap; font-variant-numeric:tabular-nums; }
+.uses b { color:var(--fg); font-weight:600; }
+.detail { padding:4px 16px 16px 16px; border-top:1px dashed var(--line); background:var(--card); }
+.facts { display:grid; grid-template-columns:repeat(auto-fill, minmax(170px, 1fr)); gap:8px 18px; margin:12px 0; font-size:12.5px; }
+.facts > div { min-width:0; }
+.facts dt { color:var(--faint); font-size:11.5px; text-transform:uppercase; letter-spacing:.05em; }
+.facts dd { margin:0; overflow-wrap:anywhere; }
+.chips { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0; }
+.chip { font-size:12px; background:var(--paper); border:1px solid var(--line); border-radius:6px; padding:1px 8px; color:var(--muted); overflow-wrap:anywhere; }
+.chip.ok { color:var(--ok); } .chip.changed { color:var(--warn); background:var(--warn-soft); } .chip.missing { color:var(--bad); }
+.label { font-size:11.5px; color:var(--faint); text-transform:uppercase; letter-spacing:.05em; margin-top:10px; }
+pre { white-space:pre-wrap; word-break:break-word; margin:8px 0; max-height:60vh; overflow:auto; background:var(--paper); border:1px solid var(--line); border-radius:8px; padding:10px 12px; font-size:12.5px; line-height:1.55; }
+.reason { font-size:12.5px; color:var(--warn); margin-top:10px; }
+.actions { display:flex; gap:8px; margin-top:12px; }
+button { font:inherit; font-size:13px; color:var(--fg); background:var(--card); border:1px solid var(--line2); border-radius:8px; padding:5px 12px; cursor:pointer; }
+button:hover { border-color:var(--faint); }
+button.go { background:var(--bad); border-color:var(--bad); color:#fff; }
+button.ok { background:var(--cobalt); border-color:var(--cobalt); color:#fff; }
+button.ok.go { background:var(--ok); border-color:var(--ok); }
+button:disabled { opacity:.5; cursor:wait; }
+h2 { font-size:15px; font-weight:650; margin:32px 0 10px; display:flex; align-items:center; gap:8px; }
+h2 small { font-weight:400; color:var(--muted); font-size:12.5px; }
+#pending { margin-top:18px; background:var(--card); border:1px solid #e8cf3a; border-radius:12px; padding:2px 16px 8px; box-shadow:inset 4px 0 0 var(--hl), var(--shadow); }
+#pending h2 { margin:12px 0 4px; }
+.suggestion { border-top:1px solid var(--line); padding:10px 0; }
+.suggestion:first-child { border-top:0; }
+.suggestion .head { display:flex; gap:10px; align-items:center; }
+.meta { color:var(--muted); font-size:12.5px; margin:4px 0; }
+.timeline { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:6px 16px; box-shadow:var(--shadow); }
+.session { display:grid; grid-template-columns:120px 1fr; gap:4px 14px; padding:9px 0; border-top:1px solid var(--line); }
+.session:first-child { border-top:0; }
+.when { color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; padding-top:2px; }
+.files { display:flex; flex-wrap:wrap; gap:4px; }
+.files .chip { font-family:ui-monospace, "Cascadia Mono", Consolas, monospace; font-size:11.5px; }
+.commits { grid-column:2; font-size:12px; color:var(--muted); }
+.commits code { color:var(--cobalt); font-size:11.5px; margin-right:6px; }
+.empty { color:var(--muted); padding:18px 0; text-align:center; font-size:13px; }
+footer { color:var(--faint); font-size:12px; padding:28px 0 40px; display:flex; gap:8px; align-items:center; }
+footer i { width:6px; height:6px; border-radius:50%; background:var(--ok); display:inline-block; }
+@media (max-width:760px) {
+  .stats, .stats.four { grid-template-columns:repeat(2, minmax(0,1fr)); gap:8px; margin-top:12px; }
+  .stats:not(.four) .stat:last-child { grid-column:span 2; }
+  .stat { padding:8px 12px; }
+  .stat b { font-size:18px; }
+  .bar-in, .wrap { padding-left:14px; padding-right:14px; }
+  .brand small { display:none; }
+  .proj, .uses { display:none; }
+  .session { grid-template-columns:1fr; }
+  .commits { grid-column:1; }
+  .tools { gap:8px; }
+}
+"##;
 
 /// The page's script, for both pages.
-pub const SCRIPT: &str = r#"// One script for both pages: the file `muistio view` writes (data embedded,
+pub const SCRIPT: &str = r##"// One script for both pages: the file `muistio view` writes (data embedded,
 // read only) and the panel `muistio serve` runs (data fetched with the
 // launch token from the URL fragment, live, with actions). All text goes in
 // through textContent: notes and suggestions are written by a model.
 const live = document.body.dataset.live === '1';
 const token = live ? new URLSearchParams(location.hash.slice(1)).get('t') : null;
+const KINDS = ['rule', 'decision', 'fact', 'event'];
 let D = { memories: [], sessions: [], suggestions: [] };
 let version = null;
+let kindSel = '', statusSel = 'live';
+const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const fold = s => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/ı/g, 'i');
-const setStatus = text => { document.getElementById('notice').textContent = text; };
+const setStatus = text => { $('notice').textContent = text; };
+const setConn = (cls, text) => { const c = $('conn'); c.className = 'conn ' + cls; c.lastChild.textContent = text; };
+// A project is stored as a path: show its last part, the whole on hover.
+const shortProject = p => p ? p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() : 'global';
+const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many);
 function prepare() {
   for (const m of D.memories) m._title = fold([m.title, (m.aliases || []).join(' ')].join(' '));
   for (const m of D.memories) m._text = fold([m.title, m.body, (m.aliases || []).join(' '), m.project || '', '#' + m.id].join(' '));
@@ -166,130 +266,213 @@ async function api(path, body) {
   return JSON.parse(text);
 }
 // A button that acts on the second click, so one stray click changes nothing.
-function twoStep(label, sure, run) {
-  const b = el('button', null, label);
+function twoStep(label, sure, run, cls) {
+  const b = el('button', cls || null, label);
+  b.type = 'button';
   b.addEventListener('click', async () => {
-    if (b.dataset.armed !== '1') { b.dataset.armed = '1'; b.textContent = sure; b.className = 'go'; return; }
+    if (b.dataset.armed !== '1') { b.dataset.armed = '1'; b.textContent = sure; b.classList.add('go'); return; }
     b.disabled = true;
     try { await run(); await refresh(); } catch (e) { setStatus(String(e.message || e)); b.disabled = false; }
   });
   return b;
 }
+const statusOk = m => statusSel === 'all' || (statusSel === 'live' ? m.status !== 'retired' : m.status === statusSel);
+function renderOverview() {
+  const ms = D.memories, n = s => ms.filter(m => m.status === s).length;
+  const shown = ms.reduce((a, m) => a + (m.injected || 0), 0);
+  const tiles = [
+    ['live', ms.length - n('retired'), 'active memories', ''],
+    ['suspect', n('suspect'), 'suspect: source changed', n('suspect') ? 'attn' : ''],
+    ['pending', (D.suggestions || []).length, 'waiting for approval', (D.suggestions || []).length ? 'attn' : ''],
+    ['retired', n('retired'), 'retired', ''],
+    ['', shown, 'times shown to the agent', 'plain'],
+  ].filter(t => live || t[0] !== 'pending');
+  $('stats').classList.toggle('four', !live);
+  const box = $('stats'); box.replaceChildren();
+  for (const [key, value, label, cls] of tiles) {
+    const t = el(key ? 'button' : 'div', 'stat ' + cls + (key && key === statusSel ? ' sel' : ''));
+    if (key) t.type = 'button';
+    t.append(el('b', null, value.toLocaleString()), el('span', null, label));
+    if (key === 'pending') t.addEventListener('click', () => $('pending').scrollIntoView({ behavior: 'smooth' }));
+    else if (key) t.addEventListener('click', () => { statusSel = key; render(); });
+    box.append(t);
+  }
+  const active = ms.filter(m => m.status !== 'retired'), mix = $('mix'), legend = $('legend');
+  mix.replaceChildren(); legend.replaceChildren();
+  for (const k of KINDS) {
+    const c = active.filter(m => m.kind === k).length;
+    if (!c) continue;
+    const i = el('i', 'k-' + k); i.style.width = (100 * c / active.length) + '%'; i.title = c + ' ' + k;
+    mix.append(i);
+    const l = el('span'); l.append(el('span', 'dot k-' + k), plural(c, k, k + 's')); legend.append(l);
+  }
+}
+function renderPills() {
+  const box = $('kind'); box.replaceChildren();
+  const base = D.memories.filter(statusOk);
+  for (const k of [''].concat(KINDS)) {
+    const p = el('button', 'pill' + (k === kindSel ? ' sel' : ''));
+    p.type = 'button';
+    if (k) p.append(el('span', 'dot k-' + k));
+    p.append(k ? k[0].toUpperCase() + k.slice(1) + 's' : 'All', el('em', null, String(k ? base.filter(m => m.kind === k).length : base.length)));
+    p.addEventListener('click', () => { kindSel = k; render(); });
+    box.append(p);
+  }
+  const st = $('status'); if (st.value !== statusSel) st.value = statusSel;
+}
+function fact(dl, name, value) { if (!value) return; const f = el('div'); f.append(el('dt', null, name), el('dd', null, value)); dl.append(f); }
 function render() {
-  const words = fold(document.getElementById('q').value).split(/\s+/).filter(Boolean);
-  const kind = document.getElementById('kind').value, status = document.getElementById('status').value, sort = document.getElementById('sort').value;
-  let shown = D.memories.filter(m =>
-    (!kind || m.kind === kind) &&
-    (status === 'all' || (status === 'live' ? m.status !== 'retired' : m.status === status)) &&
-    words.every(w => m._text.includes(w)));
+  renderOverview(); renderPills();
+  const words = fold($('q').value).split(/\s+/).filter(Boolean);
+  const sort = $('sort').value;
+  let shown = D.memories.filter(m => (!kindSel || m.kind === kindSel) && statusOk(m) && words.every(w => m._text.includes(w)));
   // While searching, memories whose title or aliases hold more of the
   // words come first; then the chosen order.
   const inTitle = m => words.filter(w => m._title.includes(w)).length;
-  const order = sort === 'id' ? (a, b) => a.id - b.id : (a, b) => b[sort] - a[sort] || a.id - b.id;
+  const order = sort === 'id' ? (a, b) => b.id - a.id : (a, b) => b[sort] - a[sort] || b.id - a.id;
   shown = shown.slice().sort((a, b) => (words.length ? inTitle(b) - inTitle(a) : 0) || order(a, b));
-  document.getElementById('count').textContent = shown.length + ' of ' + D.memories.length + ' memories';
-  const list = document.getElementById('list'); list.replaceChildren();
+  $('count').textContent = 'Showing ' + shown.length.toLocaleString() + ' of ' + plural(D.memories.length, 'memory', 'memories');
+  const list = $('list'); list.replaceChildren();
+  if (!shown.length) list.append(el('div', 'empty', D.memories.length ? 'Nothing matches. Clear the search or pick another filter.' : 'No memories yet. Run muistio remember, or import your notes.'));
   for (const m of shown.slice(0, 500)) {
-    const d = el('details', m.status);
+    const d = el('details', m.status + ' k-' + m.kind);
     const s = el('summary');
-    s.append(el('span', 'id', '#' + m.id), el('span', 'chip', m.kind));
-    if (m.status === 'suspect') s.append(el('span', 'chip suspect', 'SUSPECT'));
+    s.append(el('span', 'id', '#' + m.id), el('span', 'kind', m.kind));
+    if (m.status === 'suspect') s.append(el('span', 'flag', 'SUSPECT'));
     s.append(el('span', 't', m.title));
-    if (m.injected) s.append(el('span', 'chip', m.injected + '× shown' + (m.used ? ', used in ' + m.used : '')));
+    const pj = el('span', 'proj', shortProject(m.project)); pj.title = m.project || 'every project'; s.append(pj);
+    const u = el('span', 'uses');
+    if (m.injected) { u.append(el('b', null, String(m.injected)), '× shown'); if (m.used) u.append(', ', el('b', null, String(m.used)), ' used'); }
+    s.append(u);
     d.append(s);
     d.addEventListener('toggle', () => {
       if (!d.open || d.dataset.filled) return; d.dataset.filled = 1;
-      const meta = [m.project ? 'project ' + m.project : 'global', 'written ' + m.created];
-      if (m.updated) meta.push('updated ' + m.updated);
-      if (m.last_injected) meta.push('last shown ' + m.last_injected);
-      if (m.reason) meta.push(m.status + ': ' + m.reason);
-      if (m.source) meta.push(m.source);
-      if (m.aliases && m.aliases.length) meta.push('aliases: ' + m.aliases.join(', '));
-      for (const a of m.anchors || []) meta.push('anchor ' + a.target + ' (' + a.state + ')');
-      d.append(el('div', 'meta', meta.join(' · ')));
-      if (m.body && m.body.trim() !== m.title.trim()) d.append(el('pre', null, m.body));
+      const box = el('div', 'detail');
+      const dl = el('dl', 'facts');
+      fact(dl, 'Project', m.project || 'Global, every project');
+      fact(dl, 'Written', m.created); fact(dl, 'Updated', m.updated); fact(dl, 'Last shown', m.last_injected);
+      fact(dl, 'Shown / used', m.injected ? m.injected + ' / ' + (m.used || 0) : '');
+      fact(dl, 'Source', m.source);
+      box.append(dl);
+      if (m.reason) box.append(el('div', 'reason', m.status[0].toUpperCase() + m.status.slice(1) + ': ' + m.reason));
+      if (m.body && m.body.trim() !== m.title.trim()) box.append(el('pre', null, m.body));
+      if (m.anchors && m.anchors.length) {
+        box.append(el('div', 'label', 'Anchors'));
+        const c = el('div', 'chips'); for (const a of m.anchors) { const ch = el('span', 'chip ' + a.state, a.target + ' · ' + a.state); c.append(ch); } box.append(c);
+      }
+      if (m.aliases && m.aliases.length) {
+        box.append(el('div', 'label', 'Also known as'));
+        const c = el('div', 'chips'); for (const a of m.aliases) c.append(el('span', 'chip', a)); box.append(c);
+      }
       if (live && m.status !== 'retired') {
         const row = el('div', 'actions');
         row.append(twoStep('Retire', 'Retire #' + m.id + '?', () => api('/api/retire', { id: m.id })));
-        d.append(row);
+        box.append(row);
       }
+      d.append(box);
     });
     list.append(d);
   }
-  if (shown.length > 500) list.append(el('div', 'count', (shown.length - 500) + ' more: narrow the search'));
+  if (shown.length > 500) list.append(el('div', 'empty', (shown.length - 500).toLocaleString() + ' more: narrow the search'));
 }
 function renderSessions() {
-  const ss = document.getElementById('sessions'); ss.replaceChildren();
-  if (!D.sessions.length) ss.append(el('div', 'count', 'No sessions with edits.'));
+  const ss = $('sessions'); ss.replaceChildren();
+  $('sessions-count').textContent = D.sessions.length ? plural(D.sessions.length, 'session', 'sessions') + ' with edits' : '';
+  if (!D.sessions.length) ss.append(el('div', 'empty', 'No sessions with edits in the last 30 days.'));
   for (const w of D.sessions) {
     const r = el('div', 'session');
-    r.append(el('span', 'when', w.when + ' UTC  '), el('span', null, w.files.slice(0, 12).join(', ') + (w.files.length > 12 ? ' (+' + (w.files.length - 12) + ')' : '')));
-    if (w.commits.length) r.append(el('div', 'meta', w.commits.join(' · ')));
+    r.append(el('div', 'when', w.when + ' UTC'));
+    const f = el('div', 'files');
+    for (const p of w.files.slice(0, 12)) { const c = el('span', 'chip', p.split(/[\\/]/).pop()); c.title = p; f.append(c); }
+    if (w.files.length > 12) f.append(el('span', 'chip', '+' + (w.files.length - 12)));
+    r.append(f);
+    if (w.commits.length) {
+      const c = el('div', 'commits');
+      w.commits.slice(0, 8).forEach((line, i) => { const sp = line.indexOf(' '); if (i) c.append(el('br')); c.append(el('code', null, line.slice(0, sp)), line.slice(sp + 1)); });
+      if (w.commits.length > 8) c.append(el('br'), '+' + (w.commits.length - 8) + ' more commits');
+      r.append(c);
+    }
     ss.append(r);
   }
 }
 function renderSuggestions() {
-  const list = document.getElementById('suggestions'); list.replaceChildren();
+  const list = $('suggestions'); list.replaceChildren();
   const pending = D.suggestions || [];
-  document.getElementById('pending').hidden = !live || !pending.length;
+  $('pending').hidden = !live || !pending.length;
+  $('pending-count').textContent = plural(pending.length, 'lesson', 'lessons') + ' from your sessions; nothing is kept until you approve it';
   for (const s of pending) {
-    const r = el('div', 'suggestion');
-    const head = el('div');
-    head.append(el('span', 'id', 's' + s.id + ' '), el('span', 'chip', s.kind), el('span', 't', ' ' + s.title));
-    r.append(head, el('div', 'meta', (s.project ? 'project ' + s.project : 'global') + ' · suggested ' + s.created));
+    const r = el('div', 'suggestion k-' + s.kind);
+    const head = el('div', 'head');
+    head.append(el('span', 'id', 's' + s.id), el('span', 'kind', s.kind), el('span', 't', s.title));
+    r.append(head, el('div', 'meta', (s.project ? shortProject(s.project) : 'global') + ' · suggested ' + s.created));
     if (s.body && s.body.trim() !== s.title.trim()) r.append(el('pre', null, s.body));
     const row = el('div', 'actions');
     row.append(
-      twoStep('Approve', 'Approve as a ' + s.kind + '?', () => api('/api/approve', { id: s.id })),
+      twoStep('Approve', 'Approve as a ' + s.kind + '?', () => api('/api/approve', { id: s.id }), 'ok'),
       twoStep('Reject', 'Reject for good?', () => api('/api/reject', { id: s.id })));
     r.append(row);
     list.append(r);
   }
 }
 function show() { prepare(); render(); renderSessions(); renderSuggestions(); }
-async function refresh() { const d = await api('/api/data'); version = d.version; D = d; show(); setStatus(''); }
+async function refresh() { const d = await api('/api/data'); version = d.version; D = d; show(); setStatus(''); setConn('on', 'Live'); }
 async function poll() {
-  try { const v = await api('/api/version'); if (v.version !== version) await refresh(); else setStatus(''); }
-  catch (e) { setStatus('Not connected: the panel was stopped, or this is an old link. (' + (e.message || e) + ')'); }
+  try { const v = await api('/api/version'); if (v.version !== version) await refresh(); else { setStatus(''); setConn('on', 'Live'); } }
+  catch (e) { setConn('off', 'Not connected'); setStatus('Not connected: the panel was stopped, or this is an old link. (' + (e.message || e) + ')'); }
 }
-for (const id of ['q', 'kind', 'status', 'sort']) document.getElementById(id).addEventListener('input', render);
-if (!live) { D = JSON.parse(document.getElementById('data').textContent); show(); }
-else if (!token) setStatus('Open the link that muistio serve printed: it carries the access token.');
+$('q').addEventListener('input', render);
+$('sort').addEventListener('input', render);
+$('status').addEventListener('input', () => { statusSel = $('status').value; render(); });
+document.addEventListener('keydown', e => { if (e.key === '/' && document.activeElement !== $('q')) { e.preventDefault(); $('q').focus(); } });
+if (!live) { D = JSON.parse($('data').textContent); setConn('', 'Snapshot'); show(); }
+else if (!token) { setConn('off', 'No access token'); setStatus('Open the link that muistio serve printed: it carries the access token.'); }
 else { refresh().catch(e => setStatus(String(e.message || e))); setInterval(poll, 2000); }
-"#;
+"##;
 
-const SKELETON: &str = r#"<!DOCTYPE html>
+const SKELETON: &str = r##"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Muistio</title>
 __STYLE__
 </head>
 <body data-live="__LIVE__">
-<header>
-  <strong>Muistio</strong>
-  <input type="search" id="q" placeholder="Search title, body, aliases" autofocus>
-  <select id="kind"><option value="">all kinds</option><option>rule</option><option>decision</option><option>fact</option><option>event</option></select>
-  <select id="status"><option value="live">active + suspect</option><option value="suspect">suspect</option><option value="retired">retired</option><option value="all">all</option></select>
-  <select id="sort"><option value="id">by id</option><option value="injected">most injected</option><option value="used">most used</option></select>
-</header>
-<main>
-  <div id="notice"></div>
+<header class="bar"><div class="bar-in">
+  <div class="brand">
+    <svg width="26" height="26" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="3" width="17" height="18" rx="3.5" fill="#2233e6"/><path d="M6 9h10M6 13h10M6 17h6" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/><rect x="5" y="11.5" width="12" height="3" rx="1" fill="#ffe14d" opacity=".9"/><circle cx="20" cy="19" r="3" fill="#ffe14d"/></svg>
+    <span>Muistio</span><small>memories you chose to keep</small>
+  </div>
+  <span class="conn" id="conn"><i></i><span>Connecting</span></span>
+</div></header>
+<div class="wrap">
+  <div id="notice" role="status"></div>
+  <section class="stats" id="stats" aria-label="Overview"></section>
+  <div class="mix" id="mix" aria-hidden="true"></div>
+  <div class="legend" id="legend"></div>
   <section id="pending" hidden>
-    <h2>Suggestions waiting for approval</h2>
+    <h2>Suggestions waiting for approval <small id="pending-count"></small></h2>
     <div id="suggestions"></div>
   </section>
+  <div class="tools">
+    <label class="search"><svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M11 11l3.5 3.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      <input type="search" id="q" placeholder="Search titles, notes, aliases, #id   ( / )" aria-label="Search" autofocus></label>
+    <div class="pills" id="kind" role="group" aria-label="Kind"></div>
+    <select id="status" aria-label="Status"><option value="live">Active + suspect</option><option value="suspect">Suspect</option><option value="retired">Retired</option><option value="all">All</option></select>
+    <select id="sort" aria-label="Order"><option value="id">Newest first</option><option value="injected">Most shown</option><option value="used">Most used</option></select>
+  </div>
   <div class="count" id="count"></div>
   <div id="list"></div>
-  <h2>Work log (30 days)</h2>
-  <div id="sessions"></div>
-</main>
+  <h2>Work log <small id="sessions-count"></small></h2>
+  <div class="timeline" id="sessions"></div>
+  <footer><i></i>Local only: this page reads your store on this computer and sends nothing anywhere.</footer>
+</div>
 <script id="data" type="application/json">__DATA__</script>
 __SCRIPT__
 </body>
 </html>
-"#;
+"##;
 
 #[cfg(test)]
 mod tests {
