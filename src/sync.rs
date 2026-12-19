@@ -673,6 +673,18 @@ fn start_at(dir: &Path, tip: &str) -> Result<()> {
     if git(dir, &["ls-tree", "--name-only", "HEAD", "memories"]).is_ok_and(|t| !t.is_empty()) {
         git(dir, &["checkout", "--quiet", "--", "memories"])?;
     }
+    // The branch's other files (a README, other folders of a larger
+    // repository) are in the index now but not on disk: write those that
+    // are missing, and leave any file already here as it is.
+    let top = git(dir, &["rev-parse", "--show-toplevel"])?;
+    let top = Path::new(&top);
+    let missing = git(top, &["ls-files", "--deleted", "-z"])?;
+    let missing: Vec<&str> = missing.split('\0').filter(|f| !f.is_empty()).collect();
+    if !missing.is_empty() {
+        let mut args = vec!["checkout", "--quiet", "--"];
+        args.extend(missing);
+        git(top, &args)?;
+    }
     Ok(())
 }
 
@@ -702,8 +714,16 @@ fn merge(dir: &Path, tip: &str) -> Result<Option<usize>> {
     .lines()
     .map(str::to_string)
     .collect();
+    // Conflicts anywhere in the repository, named from its root: one
+    // outside the sync folder is not ours to settle.
+    let everywhere: Vec<String> = git(dir, &["diff", "--name-only", "--diff-filter=U"])
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
     let ours = |f: &String| f.starts_with("memories/") && f.ends_with(".json");
     let settled = !conflicted.is_empty()
+        && everywhere.len() == conflicted.len()
         && conflicted.iter().all(ours)
         && conflicted
             .iter()
@@ -725,13 +745,18 @@ fn merge(dir: &Path, tip: &str) -> Result<Option<usize>> {
         return Ok(Some(conflicted.len()));
     }
     let _ = git(dir, &["merge", "--abort"]);
-    let files = if conflicted.is_empty() {
+    let files = if everywhere.is_empty() {
         String::new()
     } else {
-        format!("\nConflicting files: {}", conflicted.join(", "))
+        format!("\nConflicting files: {}", everywhere.join(", "))
+    };
+    let hint = if format!("{e:#}").contains("would be overwritten by merge") {
+        "\nCommit or stash those changes in the repository first."
+    } else {
+        ""
     };
     bail!(
-        "{e:#}{files}\nNothing was changed. Resolve it in {} and sync again.",
+        "{e:#}{files}{hint}\nNothing was changed. Resolve it in {} and sync again.",
         dir.display()
     )
 }
@@ -739,6 +764,8 @@ fn merge(dir: &Path, tip: &str) -> Result<Option<usize>> {
 /// Sync through `dir`; when it is a git repository, pull first and commit
 /// (and push) after.
 pub fn sync(store: &Store, dir: &Path) -> Result<SyncReport> {
+    // A folder of a repository that this first run creates is in it.
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let repo = git(dir, &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|s| s == "true");
     let born = || git(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
     let mut upstream = repo && git(dir, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_ok();
@@ -1361,6 +1388,20 @@ mod tests {
         gate::write(&a, &note("First", None), Approval::Explicit).unwrap();
         let r = sync(&a, &clone).unwrap();
         assert!(r.git.contains(&"pushed".to_string()), "{:?}", r.git);
+        // A repository made with `git init` and `remote add` gets the
+        // branch's other files too, and is left clean.
+        let b = Store::open_in_memory().unwrap();
+        let own = own_repo(root.path(), "own", "master");
+        git(&own, &["remote", "add", "origin", url]).unwrap();
+        sync(&b, &own).unwrap();
+        assert!(own.join("README.md").exists());
+        assert_eq!(git_out(&own, &["status", "--porcelain"]), "");
+        assert_eq!(titles(&b), titles(&a));
+        // A folder of a clone that the first sync creates is in the clone.
+        let c = Store::open_in_memory().unwrap();
+        gate::write(&c, &note("From C", None), Approval::Explicit).unwrap();
+        let r = sync(&c, &clone.join("mem")).unwrap();
+        assert!(r.git.contains(&"pushed".to_string()), "{:?}", r.git);
     }
 
     #[test]
@@ -1472,6 +1513,16 @@ mod tests {
         for s in [&e, &f] {
             assert_eq!(only(s).body, "Shared, in full");
         }
+        // A conflict outside the sync folder is named, and not settled.
+        for (repo, text) in [(&rf, "F\n"), (&re, "E\n")] {
+            std::fs::write(repo.join("code.txt"), text).unwrap();
+            git(repo, &["add", "code.txt"]).unwrap();
+            git(repo, &["commit", "-q", "-m", "code"]).unwrap();
+        }
+        git(&re, &["push", "-q"]).unwrap();
+        let err = sync(&f, &sf).unwrap_err().to_string();
+        assert!(err.contains("Conflicting files: code.txt"), "{err}");
+        assert!(!rf.join(".git").join("MERGE_HEAD").exists());
     }
 
     fn json_files(dir: &Path) -> Vec<Value> {
