@@ -571,6 +571,8 @@ pub fn sync_files(store: &Store, dir: &Path) -> Result<SyncReport> {
         std::fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
         report.written += 1;
     }
+    // A suggestion decided on another machine is decided here too.
+    store.settle_suggestions()?;
     Ok(report)
 }
 

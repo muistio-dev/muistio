@@ -233,6 +233,8 @@ pub struct Suggestion {
     pub status: SuggestionStatus,
     pub memory_id: Option<i64>,
     pub created_at: String,
+    /// The other tool's record it was offered from (`claude-mem:<hash>`).
+    pub source_key: Option<String>,
 }
 
 /// Which memories a query may see.

@@ -354,6 +354,14 @@ const MIGRATIONS: &[&str] = &[
             muistio_index_text_v2(aliases)
         FROM memory;
     "#,
+    // v17: a suggestion offered from another tool's record (a claude-mem
+    // observation) keeps that record's source key. Approved, the memory
+    // gets it, so an import on a machine it syncs to finds it there;
+    // rejected, the key's uid is kept as deleted, so sync carries the "no"
+    // and no import brings the record back.
+    r#"
+    ALTER TABLE suggestion ADD COLUMN source_key TEXT;
+    "#,
 ];
 
 /// Sessions whose last injection is older than this many days are folded
@@ -478,7 +486,7 @@ fn anchor_from_row(r: &Row<'_>) -> rusqlite::Result<Anchor> {
 }
 
 const SUGGESTION_COLS: &str =
-    "id, kind, title, body, project, session_id, status, memory_id, created_at";
+    "id, kind, title, body, project, session_id, status, memory_id, created_at, source_key";
 
 fn suggestion_from_row(r: &Row<'_>) -> rusqlite::Result<Suggestion> {
     Ok(Suggestion {
@@ -491,6 +499,7 @@ fn suggestion_from_row(r: &Row<'_>) -> rusqlite::Result<Suggestion> {
         status: r.get(6)?,
         memory_id: r.get(7)?,
         created_at: r.get(8)?,
+        source_key: r.get(9)?,
     })
 }
 
@@ -964,6 +973,30 @@ impl Store {
         Ok(gone)
     }
 
+    /// Date a memory written just now to when what it records happened
+    /// (`at`, earlier than now): an imported record keeps its own time.
+    pub fn backdate(&self, id: i64, at: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE memory SET created_at = ?2, updated_at = NULL \
+             WHERE id = ?1 AND julianday(?2) IS NOT NULL AND ?2 < created_at",
+            params![id, at],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a memory (of any status) has this source key.
+    pub fn has_source(&self, source_key: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM memory WHERE source_key = ?1",
+                [source_key],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     /// Whether the memory imported under this source key was deleted for
     /// good, and if so the hash of the note it was last imported from
     /// (`None` inside when not known).
@@ -1227,14 +1260,43 @@ impl Store {
         body: &str,
         project: Option<&str>,
         session_id: Option<&str>,
+        source_key: Option<&str>,
     ) -> Result<Option<i64>> {
         let key = text_key(body);
         let n = self.conn.execute(
-            "INSERT OR IGNORE INTO suggestion (kind, title, body, project, session_id, text_key) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![kind, title, body, project, session_id, key],
+            "INSERT OR IGNORE INTO suggestion \
+             (kind, title, body, project, session_id, text_key, source_key) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![kind, title, body, project, session_id, key, source_key],
         )?;
         Ok((n == 1).then(|| self.conn.last_insert_rowid()))
+    }
+
+    /// Whether a suggestion (pending, approved or rejected) holds this
+    /// body: [`text_key`] of it, as [`Store::insert_suggestion`] keys it.
+    pub fn suggested_body(&self, body: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM suggestion WHERE text_key = ?1",
+                [text_key(body)],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Whether any suggestion was made under this session id.
+    pub fn suggested_in_session(&self, session_id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM suggestion WHERE session_id = ?1 LIMIT 1",
+                [session_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     pub fn suggestion(&self, id: i64) -> Result<Option<Suggestion>> {
@@ -1248,6 +1310,41 @@ impl Store {
             .optional()?)
     }
 
+    /// Close pending suggestions whose record was decided elsewhere (sync
+    /// brought a memory with its key, or its key's deletion): approved or
+    /// rejected as there. Returns how many.
+    pub fn settle_suggestions(&self) -> Result<usize> {
+        let pending: Vec<(i64, String)> = self
+            .conn
+            .prepare(
+                "SELECT id, source_key FROM suggestion \
+                 WHERE status = 'pending' AND source_key IS NOT NULL",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut settled = 0;
+        for (id, key) in pending {
+            settled += self.conn.execute(
+                &format!(
+                    "UPDATE suggestion SET status = 'approved', decided_at = {NOW_SQL}, \
+                     memory_id = (SELECT id FROM memory WHERE source_key = ?2) \
+                     WHERE id = ?1 AND EXISTS (SELECT 1 FROM memory WHERE source_key = ?2)"
+                ),
+                params![id, key],
+            )?;
+            if self.deleted_source(&key)?.is_some() {
+                settled += self.conn.execute(
+                    &format!(
+                        "UPDATE suggestion SET status = 'rejected', decided_at = {NOW_SQL} \
+                         WHERE id = ?1 AND status = 'pending'"
+                    ),
+                    [id],
+                )?;
+            }
+        }
+        Ok(settled)
+    }
+
     pub fn suggestions(&self, status: SuggestionStatus) -> Result<Vec<Suggestion>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {SUGGESTION_COLS} FROM suggestion WHERE status = ?1 ORDER BY id"
@@ -1259,14 +1356,38 @@ impl Store {
     }
 
     /// Reject a pending suggestion. Returns false if it was not pending.
+    /// Reject a pending suggestion. One offered from another tool's record
+    /// leaves that record's uid as deleted (unless a memory holds it): sync
+    /// carries the rejection to the other machines, and no import there or
+    /// here brings the record back.
     pub fn reject_suggestion(&self, id: i64) -> Result<bool> {
-        Ok(self.conn.execute(
+        let tx = self.write_tx()?;
+        let rejected = tx.execute(
             &format!(
                 "UPDATE suggestion SET status = 'rejected', decided_at = {NOW_SQL} \
                  WHERE id = ?1 AND status = 'pending'"
             ),
             [id],
-        )? == 1)
+        )? == 1;
+        if rejected {
+            let key: Option<String> = tx.query_row(
+                "SELECT source_key FROM suggestion WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )?;
+            if let Some(key) = key {
+                tx.execute(
+                    &format!(
+                        "INSERT INTO deleted_uid (uid, deleted_at) SELECT ?1, {NOW_SQL} \
+                         WHERE NOT EXISTS (SELECT 1 FROM memory WHERE source_key = ?2) \
+                         ON CONFLICT(uid) DO NOTHING"
+                    ),
+                    params![crate::sync::uid_for_source(&key), key],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(rejected)
     }
 
     /// Count of memories that searches may return (not retired) in `scope`.

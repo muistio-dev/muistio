@@ -21,7 +21,8 @@
 //!   that time.
 //!
 //! Only memories that can meet in one search are compared: the same project,
-//! or one of them global. Retired memories are ignored.
+//! or one of them global; two events are not compared. Retired memories are
+//! ignored.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -29,7 +30,7 @@ use anyhow::Result;
 use rusqlite::params;
 
 use crate::lexicon::fold;
-use crate::model::{AnchorState, Memory, Status};
+use crate::model::{AnchorState, Kind, Memory, Status};
 use crate::search::is_stopword;
 use crate::store::{ListFilter, Store};
 
@@ -218,7 +219,11 @@ fn title_clash(a: &Doc, b: &Doc) -> Vec<String> {
 }
 
 fn comparable(a: &Memory, b: &Memory) -> bool {
-    a.project.is_none() || b.project.is_none() || a.project == b.project
+    // Two events are two moments, alike or not: nothing to merge. (An
+    // import from claude-mem brings thousands, and paired them by the
+    // thousand.) An event beside a rule or fact it repeats is still shown.
+    !(a.kind == Kind::Event && b.kind == Kind::Event)
+        && (a.project.is_none() || b.project.is_none() || a.project == b.project)
 }
 
 /// Overlapping line spans (or whole files) of the same file.
@@ -262,25 +267,41 @@ pub fn analyse(store: &Store, now: f64, days: f64) -> Result<Findings> {
         .collect();
 
     // Candidate pairs: share at least two words that are not everywhere.
-    let mut postings: HashMap<&str, Vec<usize>> = HashMap::new();
+    // Events (an import brings thousands) are kept apart: two events are
+    // never a pair, and how common a word is counts only the other notes,
+    // so a pile of events neither costs a quadratic pass nor pushes a
+    // duplicate pair of rules past the cutoff.
+    let mut postings: HashMap<&str, (Vec<usize>, Vec<usize>)> = HashMap::new();
     for (i, d) in docs.iter().enumerate() {
         for w in &d.set {
-            postings.entry(w.as_str()).or_default().push(i);
+            let (notes, events) = postings.entry(w.as_str()).or_default();
+            if d.m.kind == Kind::Event {
+                events.push(i);
+            } else {
+                notes.push(i);
+            }
         }
     }
     let n = docs.len().max(1) as f64;
     let idf: HashMap<&str, f64> = postings
         .iter()
-        .map(|(w, l)| (*w, (n / l.len() as f64).ln().max(0.0) + 0.01))
+        .map(|(w, (a, b))| (*w, (n / (a.len() + b.len()) as f64).ln().max(0.0) + 0.01))
         .collect();
     // Words in more than this many notes say little about duplication, and
     // would make the pair count quadratic on big stores.
-    let common = (docs.len() / 10).clamp(20, 50);
+    let notes = docs.iter().filter(|d| d.m.kind != Kind::Event).count();
+    let common = (notes / 10).clamp(20, 50);
     let mut shared: HashMap<(usize, usize), usize> = HashMap::new();
-    for list in postings.values().filter(|l| l.len() <= common) {
-        for (x, &i) in list.iter().enumerate() {
-            for &j in &list[x + 1..] {
-                *shared.entry((i, j)).or_default() += 1;
+    let mut pair = |i: usize, j: usize| *shared.entry((i.min(j), i.max(j))).or_default() += 1;
+    for (notes, events) in postings.values().filter(|(l, _)| l.len() <= common) {
+        for (x, &i) in notes.iter().enumerate() {
+            for &j in &notes[x + 1..] {
+                pair(i, j);
+            }
+            if events.len() <= common {
+                for &j in events {
+                    pair(i, j);
+                }
             }
         }
     }

@@ -390,6 +390,7 @@ pub fn suggest(store: &Store, new: &NewMemory, session_id: Option<&str>) -> Resu
         &new.body,
         new.project.as_deref(),
         session_id,
+        new.source_key.as_deref(),
     )
 }
 
@@ -413,7 +414,9 @@ pub fn approve(store: &Store, suggestion_id: i64, edits: ApproveEdits) -> Result
         body: s.body,
         project: s.project,
         anchors: Vec::new(),
-        source_key: None,
+        // Offered from another tool's record: the memory keeps its key, so
+        // an import here or on a machine it syncs to finds it already here.
+        source_key: s.source_key,
         aliases: Vec::new(),
     };
     Ok(write(store, &new, Approval::Suggestion(suggestion_id))?.id())

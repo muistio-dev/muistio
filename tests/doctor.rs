@@ -214,3 +214,82 @@ fn doctor_stays_fast_on_a_big_store() {
     let took = start.elapsed();
     assert!(took.as_secs() < 15, "doctor took {took:?} on 1,500 notes");
 }
+
+#[test]
+fn two_events_are_never_a_duplicate_pair_but_an_event_and_a_fact_are() {
+    let store = Store::open_in_memory().unwrap();
+    let write = |kind: Kind, title: &str| {
+        let m = NewMemory {
+            kind,
+            title: title.into(),
+            body: "Release checklist ran: tagged the build, uploaded the binaries, posted notes"
+                .into(),
+            project: None,
+            anchors: Vec::new(),
+            source_key: None,
+            aliases: Vec::new(),
+        };
+        gate::write(&store, &m, Approval::Explicit).unwrap().id()
+    };
+    let first = write(Kind::Event, "Release checklist ran on Monday");
+    let second = write(Kind::Event, "Release checklist ran on Tuesday");
+    let f = analyse(&store, julian_now(), 30.0).unwrap();
+    assert!(f.duplicates.is_empty(), "{:?}", f.duplicates);
+
+    let fact = write(Kind::Fact, "Release checklist runs each Monday");
+    let f = analyse(&store, julian_now(), 30.0).unwrap();
+    let pairs: BTreeSet<(i64, i64)> = f.duplicates.iter().map(|p| (p.a, p.b)).collect();
+    assert!(
+        pairs.contains(&(first, fact)) || pairs.contains(&(second, fact)),
+        "{pairs:?}"
+    );
+    assert!(!pairs.contains(&(first, second)));
+}
+
+#[test]
+fn a_pile_of_events_does_not_hide_two_rules_that_say_the_same() {
+    // How common a word is counts only the notes: hundreds of imported
+    // events using the same words must not push a duplicate pair of rules
+    // past the cutoff.
+    let store = Store::open_in_memory().unwrap();
+    let note = |kind: Kind, title: &str, body: &str| NewMemory {
+        kind,
+        title: title.into(),
+        body: body.into(),
+        project: None,
+        anchors: Vec::new(),
+        source_key: None,
+        aliases: Vec::new(),
+    };
+    let body = "Rotate the staging certificate before the vendor window closes";
+    let a = gate::write(
+        &store,
+        &note(Kind::Rule, "Rotate staging certificate early", body),
+        Approval::Explicit,
+    )
+    .unwrap()
+    .id();
+    let b = gate::write(
+        &store,
+        &note(Kind::Rule, "Staging certificate rotation comes early", body),
+        Approval::Explicit,
+    )
+    .unwrap()
+    .id();
+    for i in 0..400 {
+        let e = note(
+            Kind::Event,
+            &format!("Session {i} looked at the staging certificate rotation"),
+            &format!("Run {i}: certificate staging rotation vendor window closes early"),
+        );
+        gate::write(&store, &e, Approval::Explicit).unwrap();
+    }
+    let f = analyse(&store, julian_now(), 30.0).unwrap();
+    assert!(
+        f.duplicates
+            .iter()
+            .any(|d| (d.a.min(d.b), d.a.max(d.b)) == (a.min(b), a.max(b))),
+        "{:?}",
+        f.duplicates
+    );
+}

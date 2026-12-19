@@ -206,6 +206,8 @@ h2 small { font-weight:400; color:var(--muted); font-size:12.5px; }
 #pending { margin-top:18px; background:var(--card); border:1px solid #e8cf3a; border-radius:12px; padding:2px 16px 8px; box-shadow:inset 4px 0 0 var(--hl), var(--shadow); }
 #pending h2 { margin:12px 0 4px; }
 .suggestion { border-top:1px solid var(--line); padding:10px 0; }
+pre.clamp { max-height:7.2em; overflow:hidden; mask-image:linear-gradient(to bottom, #000 60%, transparent); -webkit-mask-image:linear-gradient(to bottom, #000 60%, transparent); }
+button.link { background:none; border-color:transparent; color:var(--cobalt); padding-left:4px; padding-right:4px; }
 .suggestion:first-child { border-top:0; }
 .suggestion .head { display:flex; gap:10px; align-items:center; }
 .meta { color:var(--muted); font-size:12.5px; margin:4px 0; }
@@ -399,15 +401,25 @@ function renderSuggestions() {
   const list = $('suggestions'); list.replaceChildren();
   const pending = D.suggestions || [];
   $('pending').hidden = !live || !pending.length;
-  $('pending-count').textContent = plural(pending.length, 'lesson', 'lessons') + ' from your sessions; nothing is kept until you approve it';
+  $('pending-count').textContent = plural(pending.length, 'suggestion', 'suggestions') + '; nothing is kept until you approve it';
   for (const s of pending) {
     const r = el('div', 'suggestion k-' + s.kind);
     const head = el('div', 'head');
     head.append(el('span', 'id', 's' + s.id), el('span', 'kind', s.kind), el('span', 't', s.title));
     r.append(head, el('div', 'meta', (s.project ? shortProject(s.project) : 'global') + ' · suggested ' + s.created));
-    if (s.body && s.body.trim() !== s.title.trim()) r.append(el('pre', null, s.body));
     const row = el('div', 'actions');
-    row.append(
+    if (s.body && s.body.trim() !== s.title.trim()) {
+      const pre = el('pre', s.body.length > 360 ? 'clamp' : null, s.body);
+      r.append(pre);
+      // A long suggestion shows its first lines; the rest on request.
+      if (s.body.length > 360) {
+        const more = el('button', 'link', 'Show all');
+        more.type = 'button';
+        more.addEventListener('click', () => { const open = pre.classList.toggle('clamp'); more.textContent = open ? 'Show all' : 'Show less'; });
+        row.append(more);
+      }
+    }
+    row.prepend(
       twoStep('Approve', 'Approve as a ' + s.kind + '?', () => api('/api/approve', { id: s.id }), 'ok'),
       twoStep('Reject', 'Reject for good?', () => api('/api/reject', { id: s.id })));
     r.append(row);

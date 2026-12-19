@@ -20,6 +20,7 @@ pub mod inject;
 pub mod install;
 pub mod lexicon;
 pub mod mcp;
+pub mod migrate;
 pub mod model;
 pub mod paths;
 pub mod redact;

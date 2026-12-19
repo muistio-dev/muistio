@@ -194,6 +194,25 @@ pub enum Command {
         #[arg(long, conflicts_with = "dry_run")]
         quiet: bool,
     },
+    /// Move over from another memory tool: find claude-mem's database and
+    /// Claude Code's memory folders, report what would come in and what
+    /// would not, and with --apply bring it in. The first time, the newest
+    /// claude-mem decisions and pitfalls with the most to say go to the
+    /// approval queue; the rest become searchable events.
+    Migrate {
+        /// Write: without it, nothing is changed.
+        #[arg(long)]
+        apply: bool,
+        /// The claude-mem database (default ~/.claude-mem/claude-mem.db).
+        #[arg(long)]
+        claude_mem: Option<PathBuf>,
+        /// Claude Code's projects folder (default ~/.claude/projects).
+        #[arg(long)]
+        claude_dir: Option<PathBuf>,
+        /// How many to offer for approval on the first migration.
+        #[arg(long, default_value_t = 50)]
+        queue: usize,
+    },
     /// Import durable observations from a claude-mem database (read-only):
     /// by default types decision and gotcha, as events (searchable, never in
     /// the session-start set). Running it again adds only new ones.

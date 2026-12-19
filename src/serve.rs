@@ -578,6 +578,7 @@ mod tests {
                 "body a",
                 None,
                 None,
+                None,
             )
             .unwrap()
             .unwrap();
@@ -587,6 +588,7 @@ mod tests {
                 Kind::Rule,
                 "<img src=x onerror=alert(1)>",
                 "body b",
+                None,
                 None,
                 None,
             )
@@ -634,7 +636,7 @@ mod tests {
         let before = p.respond(&get(&p, "/api/version", Some(&token))).body;
         let other = Store::open(&dir.path().join("m.db")).unwrap();
         other
-            .insert_suggestion(Kind::Rule, "A hook wrote this", "b", None, None)
+            .insert_suggestion(Kind::Rule, "A hook wrote this", "b", None, None, None)
             .unwrap();
         let after = p.respond(&get(&p, "/api/version", Some(&token))).body;
         assert_ne!(before, after);

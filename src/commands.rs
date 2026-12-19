@@ -594,6 +594,21 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::Migrate {
+            apply,
+            claude_mem,
+            claude_dir,
+            queue,
+        } => {
+            let store = Store::open(&db_path)?;
+            let sources = crate::migrate::Sources {
+                claude_mem,
+                claude_dir,
+                claude_settings: None,
+            };
+            crate::migrate::run(&store, &sources, queue, apply, out)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::ImportClaudeMem {
             source,
             types,
@@ -609,7 +624,7 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<ExitCode> {
                     .join("claude-mem.db"),
             };
             let store = Store::open(&db_path)?;
-            let r = crate::claude_mem::import(&store, &source, &types, kind, limit, dry_run)?;
+            let r = crate::claude_mem::import(&store, &source, &types, kind, limit, 0, dry_run)?;
             let verb = if dry_run { "would import" } else { "imported" };
             writeln!(
                 out,
