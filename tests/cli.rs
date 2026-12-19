@@ -681,3 +681,53 @@ fn install_then_uninstall_in_a_fresh_home() {
         "install and uninstall never open the database"
     );
 }
+
+#[test]
+fn a_reader_that_stops_early_is_not_an_error() {
+    use std::io::{BufRead, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.db");
+    let memories: Vec<serde_json::Value> = (0..300)
+        .map(|i| {
+            serde_json::json!({
+                "kind": "fact",
+                "title": format!("Note {i}"),
+                "body": "a long enough body ".repeat(20),
+                "status": "active",
+            })
+        })
+        .collect();
+    let file = dir.path().join("in.json");
+    std::fs::write(
+        &file,
+        serde_json::json!({"format": "muistio-export", "version": 1, "memories": memories})
+            .to_string(),
+    )
+    .unwrap();
+    muistio(&db).arg("restore").arg(&file).assert().success();
+    // Like `muistio export | head -1`: far more than a pipe buffer holds.
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_muistio"))
+        .arg("--db")
+        .arg(&db)
+        .env("MUISTIO_LOG", db.with_extension("log"))
+        .arg("export")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

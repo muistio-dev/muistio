@@ -35,7 +35,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -91,8 +91,9 @@ fn work_log_enabled() -> bool {
 }
 
 /// SessionStart sources after which the model no longer has earlier
-/// injections in its context.
-const RESET_SOURCES: &[&str] = &["compact", "clear"];
+/// injections in its context. `resume` is the one that keeps them: the
+/// resumed transcript still holds them, so they are not sent again.
+const RESET_SOURCES: &[&str] = &["startup", "compact", "clear"];
 
 /// Whose context an injection lands in. A subagent shares the session id
 /// with its parent but not its context, so each has its own key and a memory
@@ -239,8 +240,10 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
                     .source
                     .as_deref()
                     .is_some_and(|s| RESET_SOURCES.contains(&s))
+                && let Err(e) = store.reset_context(&context)
             {
-                store.reset_context(&context)?;
+                // A store that cannot be written still gives its memories.
+                log_line(&format!("reset context: {e:#}"));
             }
             if event == "SessionStart"
                 && let Err(e) = store.prune_log(julian_now(), crate::store::LOG_KEEP_DAYS)
@@ -258,8 +261,10 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
             }
             // At session start, one line about the last session with edits
             // here, paid for out of the same budget.
+            // A resumed transcript already has the line.
+            let resumed = input.source.as_deref() == Some("resume");
             let last = match trigger {
-                Trigger::SessionStart if work_log_enabled() => {
+                Trigger::SessionStart if work_log_enabled() && !resumed => {
                     worklog::last_session_line(&store, &project, session, LAST_SESSION_DAYS)
                         .unwrap_or_else(|e| {
                             log_line(&format!("work log: {e:#}"));
@@ -328,6 +333,10 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
             let store = Store::open_for_hook(db_path)?;
             let mut lines = Vec::new();
             for lesson in lessons {
+                // Scrubbed before it is clipped (a key cut short by the
+                // clip would no longer look like one) and before it is
+                // echoed: the user sees what is stored, never the secret.
+                let lesson = crate::redact::scrub(&lesson).text;
                 let new = NewMemory {
                     kind: Kind::Rule,
                     title: clip(&lesson, 120),
@@ -338,9 +347,10 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
                     aliases: Vec::new(),
                 };
                 if let Some(id) = gate::suggest(&store, &new, Some(session))? {
+                    let stored = gate::sanitize(&new);
                     lines.push(format!(
                         "Muistio suggests remembering #{id}: \"{}\". Keep it: `muistio approve {id}` · drop it: `muistio reject {id}`",
-                        clip(&new.title, 100)
+                        clip(&stored.title, 100)
                     ));
                 }
             }
@@ -362,9 +372,14 @@ fn run(
 ) -> Result<()> {
     let mut raw = String::new();
     stdin
-        .take(MAX_INPUT_BYTES)
+        .take(MAX_INPUT_BYTES + 1)
         .read_to_string(&mut raw)
         .context("cannot read hook input")?;
+    ensure!(
+        raw.len() as u64 <= MAX_INPUT_BYTES,
+        "hook input is over {} MiB; ignored",
+        MAX_INPUT_BYTES >> 20
+    );
     let db_path = paths::database_path(db)?;
     let output = if agent == Agent::Claude {
         let input: HookInput =
@@ -567,6 +582,139 @@ mod tests {
             !edit(Some("agent-1")),
             "the subagent's context was not compacted"
         );
+    }
+
+    #[test]
+    fn a_lesson_with_a_secret_is_never_echoed_or_stored_in_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("m.db");
+        let key = format!("sk-ant-{}", "a1".repeat(20));
+        // The key straddles the title's clip at 120 characters.
+        let lesson = format!("Lesson: {} {key} rotate it", "word ".repeat(21));
+        let input = HookInput {
+            session_id: Some("s".into()),
+            cwd: Some(dir.path().to_string_lossy().to_string()),
+            last_assistant_message: Some(lesson),
+            ..HookInput::default()
+        };
+        let out = handle("Stop", &input, &db).unwrap().unwrap();
+        let shown = out["systemMessage"].as_str().unwrap();
+        assert!(shown.contains("muistio approve"));
+        assert!(!shown.contains("sk-ant-"), "{shown}");
+        let store = Store::open(&db).unwrap();
+        let (title, body): (String, String) = store
+            .connection()
+            .query_row("SELECT title, body FROM suggestion", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert!(!title.contains("sk-ant-") && !body.contains("sk-ant-"));
+        assert!(body.contains("[REDACTED:anthropic-key]"));
+    }
+
+    #[test]
+    fn a_read_only_store_still_gives_its_memories() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("m.db");
+        {
+            let store = Store::open(&db).unwrap();
+            gate::write(
+                &store,
+                &NewMemory {
+                    kind: Kind::Rule,
+                    title: "Invoice numbers are never reused".into(),
+                    body: "a cancelled invoice keeps its number".into(),
+                    project: None,
+                    anchors: Vec::new(),
+                    source_key: None,
+                    aliases: Vec::new(),
+                },
+                gate::Approval::Explicit,
+            )
+            .unwrap();
+        }
+        let set_ro = |ro: bool| {
+            for entry in std::fs::read_dir(dir.path()).unwrap() {
+                let path = entry.unwrap().path();
+                let mut p = std::fs::metadata(&path).unwrap().permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                p.set_readonly(ro);
+                std::fs::set_permissions(&path, p).unwrap();
+            }
+        };
+        set_ro(true);
+        // A new session (whose start resets its context), and a prompt in
+        // another one (where the store can be written, as for root on
+        // Linux, a memory shown at a session's start is not shown again).
+        let start = HookInput {
+            session_id: Some("s0".into()),
+            cwd: Some(dir.path().to_string_lossy().to_string()),
+            source: Some("startup".into()),
+            ..HookInput::default()
+        };
+        let input = HookInput {
+            session_id: Some("s".into()),
+            cwd: Some(dir.path().to_string_lossy().to_string()),
+            prompt: Some("how do we number an invoice?".into()),
+            ..HookInput::default()
+        };
+        let started = handle("SessionStart", &start, &db);
+        let out = handle("UserPromptSubmit", &input, &db);
+        set_ro(false);
+        for out in [started, out] {
+            let out = out.unwrap().expect("memories still injected");
+            assert!(
+                out["hookSpecificOutput"]["additionalContext"]
+                    .as_str()
+                    .unwrap()
+                    .contains("never reused")
+            );
+        }
+    }
+
+    #[test]
+    fn a_resumed_session_does_not_get_its_start_set_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("m.db");
+        {
+            let store = Store::open(&db).unwrap();
+            gate::write(
+                &store,
+                &NewMemory {
+                    kind: Kind::Rule,
+                    title: "Always run the linter".into(),
+                    body: "before a commit".into(),
+                    project: None,
+                    anchors: Vec::new(),
+                    source_key: None,
+                    aliases: Vec::new(),
+                },
+                gate::Approval::Explicit,
+            )
+            .unwrap();
+        }
+        let start = |source: &str| -> bool {
+            let input = HookInput {
+                session_id: Some("s1".into()),
+                cwd: Some(dir.path().to_string_lossy().to_string()),
+                source: Some(source.into()),
+                ..HookInput::default()
+            };
+            handle("SessionStart", &input, &db)
+                .unwrap()
+                .and_then(|o| {
+                    o["hookSpecificOutput"]["additionalContext"]
+                        .as_str()
+                        .map(|c| c.contains("linter"))
+                })
+                .unwrap_or(false)
+        };
+        assert!(start("startup"));
+        assert!(!start("resume"), "the resumed transcript still has it");
+        assert!(start("compact"), "compaction dropped it");
+        assert!(!start("resume"));
+        assert!(start("clear"));
+        assert!(start("startup"), "a fresh start under the same id");
     }
 
     #[test]

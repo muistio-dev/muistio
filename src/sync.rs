@@ -31,8 +31,8 @@ use anyhow::{Context, Result, bail};
 use rusqlite::params;
 use serde_json::{Value, json};
 
-use crate::gate::{self, Approval, WriteOutcome};
-use crate::model::{Memory, Status};
+use crate::gate::{self, Approval};
+use crate::model::{Memory, NewMemory, Status};
 use crate::redact::scrub;
 use crate::store::{self, ListFilter, Store};
 use crate::transfer;
@@ -50,14 +50,18 @@ fn fnv(bytes: &[u8], offset: u64) -> u64 {
     h
 }
 
+/// A 128-bit hash of `bytes` as hex, the same on every platform.
+pub fn hash_hex(bytes: &[u8]) -> String {
+    format!(
+        "{:016x}{:016x}",
+        fnv(bytes, 0xcbf2_9ce4_8422_2325),
+        fnv(bytes, 0x6c62_272e_07bb_0142)
+    )
+}
+
 /// The uid of a memory with this source key: the same on every machine.
 pub fn uid_for_source(source_key: &str) -> String {
-    let b = source_key.as_bytes();
-    format!(
-        "k{:016x}{:016x}",
-        fnv(b, 0xcbf2_9ce4_8422_2325),
-        fnv(b, 0x6c62_272e_07bb_0142)
-    )
+    format!("k{}", hash_hex(source_key.as_bytes()))
 }
 
 fn random_uid() -> String {
@@ -69,15 +73,103 @@ fn random_uid() -> String {
     format!("r{:016x}{:016x}", r(), r())
 }
 
-/// Give every memory without a uid one. Returns how many were given.
-pub fn ensure_uids(store: &Store) -> Result<usize> {
+/// The uid of a note written by hand: from what it says (kind, title,
+/// project and body), so the same note written on two machines is one
+/// memory from its first sync, and a deletion, retirement or edit on either
+/// side reaches the other like any change.
+fn uid_for_content(kind: &str, title: &str, project: Option<&str>, body: &str) -> String {
+    format!(
+        "c{}",
+        hash_hex(format!("{kind}\0{title}\0{}\0{body}", project.unwrap_or("")).as_bytes())
+    )
+}
+
+/// Give every memory without a uid one: from its source key, or from its
+/// content. A content uid already taken here (a second copy, say one
+/// retired by `merge`), deleted here, or whose file in `folder` is a
+/// deletion or a retirement made before this copy was written gives way to
+/// a random one: the note was written again after it went, and that is a
+/// new note (a copy written before the deletion or retirement is that note,
+/// and the deletion or retirement applies to it). When this copy has not
+/// been edited since it was written, it joins the uid's file as of the
+/// note's first writing, so an edit made since on another machine wins
+/// over a copy that only repeats the first version. A note edited after
+/// its first sync keeps the uid of its first version, so the same edit
+/// written by hand on another machine is a separate note. Returns how many
+/// were given.
+pub fn ensure_uids(store: &Store, folder: &Path) -> Result<usize> {
     let conn = store.connection();
-    let mut stmt = conn.prepare("SELECT id, source_key FROM memory WHERE uid IS NULL")?;
-    let rows: Vec<(i64, Option<String>)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+    let mut stmt = conn.prepare(
+        "SELECT id, source_key, kind, title, project, body, created_at, \
+         coalesce(updated_at, created_at) = created_at FROM memory WHERE uid IS NULL ORDER BY id",
+    )?;
+    type Row = (
+        i64,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        bool,
+    );
+    let rows: Vec<Row> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+            ))
+        })?
         .collect::<rusqlite::Result<_>>()?;
-    for (id, key) in &rows {
-        let uid = key.as_deref().map_or_else(random_uid, uid_for_source);
+    let deleted = store.deleted_uids()?;
+    for (id, key, kind, title, project, body, created, untouched) in &rows {
+        let uid = match key {
+            Some(key) => uid_for_source(key),
+            None => {
+                let uid = uid_for_content(kind, title, project.as_deref(), body);
+                let taken: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM memory WHERE uid = ?1)",
+                    [&uid],
+                    |r| r.get(0),
+                )?;
+                let file = std::fs::read_to_string(folder.join(format!("{uid}.json")))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+                // Retired or deleted elsewhere: this copy is that note only if
+                // it was written before then; written after, it is new.
+                let gone = file.as_ref().is_some_and(|v| {
+                    (is_tombstone(v) || v.get("status").and_then(Value::as_str) == Some("retired"))
+                        && v.get("updated_at")
+                            .and_then(Value::as_str)
+                            .is_some_and(|at| created.as_str() >= at)
+                });
+                if taken || gone || deleted.contains_key(&uid) {
+                    random_uid()
+                } else {
+                    // Only a copy not edited here since it was written: an
+                    // edit made here keeps its own time.
+                    if let Some(first) = file
+                        .as_ref()
+                        .filter(|_| *untouched)
+                        .and_then(|v| v.get("created_at"))
+                        .and_then(Value::as_str)
+                    {
+                        conn.execute(
+                            "UPDATE memory SET updated_at = ?2 \
+                             WHERE id = ?1 AND coalesce(updated_at, created_at) > ?2",
+                            params![id, first],
+                        )?;
+                    }
+                    uid
+                }
+            }
+        };
         conn.execute("UPDATE memory SET uid = ?2 WHERE id = ?1", params![id, uid])?;
     }
     Ok(rows.len())
@@ -124,8 +216,9 @@ fn record(uid: &str, m: &Memory) -> Value {
     v
 }
 
-/// The content part of a file, comparable with [`content`].
-fn file_content(v: &Value) -> Value {
+/// The content part of a file as written, comparable with [`content`]:
+/// equal only when the file needs no rewriting.
+fn file_content_as_is(v: &Value) -> Value {
     let mut c = v.clone();
     if let Some(o) = c.as_object_mut() {
         for k in ["format", "version", "uid", "created_at", "updated_at"] {
@@ -138,12 +231,41 @@ fn file_content(v: &Value) -> Value {
     c
 }
 
+/// The content part of a file, comparable with [`content`] to tell whether
+/// it is another version of the memory.
+fn file_content(v: &Value) -> Value {
+    let mut c = file_content_as_is(v);
+    if let Some(o) = c.as_object_mut() {
+        // Redacted as `content` is: a file written by a build that did not
+        // yet redact some kind of secret equals our record of it.
+        for k in ["title", "body"] {
+            if let Some(Value::String(t)) = o.get_mut(k) {
+                *t = scrub(t).text;
+            }
+        }
+        if let Some(Value::Array(a)) = o.get_mut("aliases") {
+            for x in a.iter_mut() {
+                if let Value::String(t) = x {
+                    *t = scrub(t).text;
+                }
+            }
+            a.sort_by_key(|x| x.as_str().unwrap_or("").to_lowercase());
+        }
+    }
+    c
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SyncReport {
     pub created: usize,
     pub updated: usize,
     pub retired: usize,
+    /// Memories deleted here because another machine deleted them for good.
+    pub deleted: usize,
     pub written: usize,
+    /// Files stamped in the future (another machine's clock runs ahead;
+    /// its edits win until this machine's clock catches up).
+    pub future: Vec<String>,
     /// Files that could not be read or applied: (file name, reason).
     pub skipped: Vec<(String, String)>,
     /// What git did, one line per step; empty outside a repository.
@@ -180,84 +302,199 @@ fn set_stamp(store: &Store, id: i64, uid: Option<&str>, updated_at: &str) -> Res
     Ok(())
 }
 
-/// Apply one file to the store.
-fn apply(
-    store: &Store,
-    file: &Value,
-    local: &HashMap<String, Memory>,
-    report: &mut SyncReport,
-) -> Result<()> {
-    if file.get("format").and_then(Value::as_str) != Some(FORMAT) {
-        bail!("not a Muistio memory file");
-    }
-    if file.get("version").and_then(Value::as_i64) != Some(VERSION) {
-        bail!("unsupported version");
-    }
-    let uid = file.get("uid").and_then(Value::as_str).context("no uid")?;
-    let file_stamp = file
-        .get("updated_at")
-        .and_then(Value::as_str)
-        .context("no updated_at")?;
-    let (new, status, reason) = transfer::parse_memory(file)?;
-    let new = gate::sanitize(&new);
-    let file_retired = status == Status::Retired;
-    match local.get(uid) {
-        None => {
-            if transfer::exists(store, &new)? && new.source_key.is_none() {
-                // The same note written on both machines: keep one.
-                return Ok(());
+/// The file left for a memory deleted for good: no content, only the uid
+/// and when, so the deletion reaches every machine.
+fn tombstone(uid: &str, deleted_at: &str) -> Value {
+    json!({
+        "format": FORMAT,
+        "version": VERSION,
+        "uid": uid,
+        "deleted": true,
+        "updated_at": deleted_at,
+    })
+}
+
+fn is_tombstone(v: &Value) -> bool {
+    v.get("deleted").and_then(Value::as_bool) == Some(true)
+}
+
+/// A JSON value as text with object keys sorted at every level: the same
+/// on every machine whatever order a file was written in.
+fn canonical(v: &Value) -> String {
+    fn sorted(v: &Value) -> Value {
+        match v {
+            Value::Object(o) => {
+                let mut keys: Vec<&String> = o.keys().collect();
+                keys.sort();
+                Value::Object(
+                    keys.into_iter()
+                        .map(|k| (k.clone(), sorted(&o[k])))
+                        .collect(),
+                )
             }
-            let id = match gate::write(store, &new, Approval::Explicit)? {
-                WriteOutcome::Created(id) => id,
-                other => other.id(),
-            };
-            if file_retired {
-                store.retire(id, reason.as_deref())?;
-            }
-            set_stamp(store, id, Some(uid), file_stamp)?;
-            report.created += 1;
+            Value::Array(a) => Value::Array(a.iter().map(sorted).collect()),
+            other => other.clone(),
         }
-        Some(m) => {
-            if content(m) == file_content(file) {
-                return Ok(());
+    }
+    sorted(v).to_string()
+}
+
+/// Whether a file's version of a memory wins over ours: the later stamp;
+/// on equal stamps (two machines changed it in the same instant, or two
+/// stores that each took the other's stamp) the greater content, compared
+/// the same way on both sides, so they settle on one version instead of
+/// trading theirs for ours on every sync.
+fn file_wins(file_stamp: &str, file: &Value, ours_stamp: &str, ours: &Value) -> bool {
+    match file_stamp.cmp(ours_stamp) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => canonical(file) > canonical(ours),
+    }
+}
+
+/// What one sync run has learned so far, shared by every file it applies.
+struct Pass<'a> {
+    store: &'a Store,
+    /// Local memories by uid; kept current as uids change.
+    local: HashMap<String, Memory>,
+    deleted: HashMap<String, String>,
+    /// Stamps after this are a clock running ahead.
+    future: String,
+    report: SyncReport,
+}
+
+impl Pass<'_> {
+    /// Apply one file to the store.
+    fn apply(&mut self, name: &str, file: &Value) -> Result<()> {
+        if file.get("format").and_then(Value::as_str) != Some(FORMAT) {
+            bail!("not a Muistio memory file");
+        }
+        if file.get("version").and_then(Value::as_i64) != Some(VERSION) {
+            bail!("unsupported version");
+        }
+        let uid = file.get("uid").and_then(Value::as_str).context("no uid")?;
+        let file_stamp = file
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .context("no updated_at")?;
+        if file_stamp > self.future.as_str() {
+            self.report.future.push(name.to_string());
+        }
+        if is_tombstone(file) {
+            return self.apply_deletion(uid, file_stamp);
+        }
+        if let Some(at) = self.deleted.get(uid)
+            && file_stamp <= at.as_str()
+        {
+            // Deleted here after that version was written: the tombstone
+            // this run writes replaces the file.
+            return Ok(());
+        }
+        let (new, status, reason) = transfer::parse_memory(file)?;
+        let new = gate::sanitize(&new);
+        if let Some(m) = self.local.get(uid).cloned() {
+            return self.update(&m, file, &new, status, reason.as_deref(), file_stamp);
+        }
+        let id = gate::write(self.store, &new, Approval::Explicit)?.id();
+        if status == Status::Retired {
+            self.store.retire(id, reason.as_deref())?;
+        }
+        set_stamp(self.store, id, Some(uid), file_stamp)?;
+        self.store.mark_synced(id)?;
+        self.report.created += 1;
+        Ok(())
+    }
+
+    /// A tombstone: delete our copy unless it changed after the deletion.
+    fn apply_deletion(&mut self, uid: &str, at: &str) -> Result<()> {
+        match self.local.get(uid) {
+            Some(m) if stamp(m) <= at => {
+                self.store.delete(m.id)?;
+                self.store.record_deleted(uid, at, false)?;
+                self.local.remove(uid);
+                self.deleted.insert(uid.to_string(), at.to_string());
+                self.report.deleted += 1;
             }
-            let newer = file_stamp > stamp(m);
-            let mut changed = false;
-            if newer {
-                let mut ours = content(m);
-                let mut theirs = file_content(file);
-                for v in [&mut ours, &mut theirs] {
-                    let o = v.as_object_mut().expect("object");
-                    o.remove("status");
-                    o.remove("status_reason");
-                }
-                if ours != theirs {
-                    store::update_memory(store.connection(), m.id, &new)?;
-                    report.updated += 1;
-                    changed = true;
+            // Edited here after it was deleted there: it stays, and our
+            // record replaces the tombstone.
+            Some(_) => {}
+            None => {
+                self.store.record_deleted(uid, at, true)?;
+                let entry = self.deleted.entry(uid.to_string()).or_default();
+                if entry.as_str() < at {
+                    *entry = at.to_string();
                 }
             }
-            if file_retired && m.status != Status::Retired {
-                store.retire(m.id, reason.as_deref())?;
-                report.retired += 1;
+        }
+        Ok(())
+    }
+
+    /// A file for a memory we have: last writer wins; a retirement always
+    /// applies.
+    fn update(
+        &mut self,
+        m: &Memory,
+        file: &Value,
+        new: &NewMemory,
+        status: Status,
+        reason: Option<&str>,
+        file_stamp: &str,
+    ) -> Result<()> {
+        let theirs_all = file_content(file);
+        if content(m) == theirs_all {
+            return Ok(());
+        }
+        let newer = file_wins(file_stamp, &theirs_all, stamp(m), &content(m));
+        let mut changed = false;
+        if newer {
+            let mut ours = content(m);
+            let mut theirs = theirs_all;
+            for v in [&mut ours, &mut theirs] {
+                let o = v.as_object_mut().expect("object");
+                o.remove("status");
+                o.remove("status_reason");
+            }
+            if ours != theirs {
+                store::update_memory(self.store.connection(), m.id, new, store::Aliases::Replace)?;
+                self.report.updated += 1;
                 changed = true;
             }
-            if changed && newer {
-                set_stamp(store, m.id, None, file_stamp)?;
-            }
         }
+        if status == Status::Retired && m.status != Status::Retired {
+            self.store.retire(m.id, reason)?;
+            self.report.retired += 1;
+            changed = true;
+        }
+        if changed && newer {
+            set_stamp(self.store, m.id, None, file_stamp)?;
+            self.store.mark_synced(m.id)?;
+        }
+        Ok(())
     }
-    Ok(())
 }
+
+/// How far ahead of this machine's clock a file's stamp may be before the
+/// report says that machine's clock runs ahead.
+const CLOCK_SLACK: &str = "+10 minutes";
 
 /// Sync the store with the files in `dir/memories`, without git.
 pub fn sync_files(store: &Store, dir: &Path) -> Result<SyncReport> {
     let folder = dir.join("memories");
     std::fs::create_dir_all(&folder)
         .with_context(|| format!("cannot create {}", folder.display()))?;
-    ensure_uids(store)?;
-    let mut report = SyncReport::default();
-    let local = local_by_uid(store)?;
+    ensure_uids(store, &folder)?;
+    let future: String = store.connection().query_row(
+        &format!("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '{CLOCK_SLACK}')"),
+        [],
+        |r| r.get(0),
+    )?;
+    let mut pass = Pass {
+        store,
+        local: local_by_uid(store)?,
+        deleted: store.deleted_uids()?,
+        future,
+        report: SyncReport::default(),
+    };
     let mut names: Vec<PathBuf> = std::fs::read_dir(&folder)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
@@ -273,18 +510,48 @@ pub fn sync_files(store: &Store, dir: &Path) -> Result<SyncReport> {
             .map_err(anyhow::Error::from)
             .and_then(|t| serde_json::from_str::<Value>(&t).map_err(anyhow::Error::from))
             // No outer transaction: the gate opens its own.
-            .and_then(|v| apply(store, &v, &local, &mut report));
+            .and_then(|v| pass.apply(&name, &v));
         if let Err(e) = result {
-            report.skipped.push((name, format!("{e:#}")));
+            pass.report.skipped.push((name, format!("{e:#}")));
         }
     }
-    ensure_uids(store)?;
-    for (uid, m) in local_by_uid(store)? {
-        let path = folder.join(format!("{uid}.json"));
-        let current = std::fs::read_to_string(&path)
+    let mut report = pass.report;
+    ensure_uids(store, &folder)?;
+    let local = local_by_uid(store)?;
+    let read = |path: &Path| {
+        std::fs::read_to_string(path)
             .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok());
-        if current.as_ref().map(file_content) == Some(content(&m)) {
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    };
+    for (uid, at) in store.deleted_uids()? {
+        if local.contains_key(&uid) {
+            continue;
+        }
+        let path = folder.join(format!("{uid}.json"));
+        let current = read(&path);
+        let stale = match &current {
+            Some(v) if is_tombstone(v) => {
+                v.get("updated_at").and_then(Value::as_str) < Some(at.as_str())
+            }
+            Some(v) => v.get("updated_at").and_then(Value::as_str) <= Some(at.as_str()),
+            None => true,
+        };
+        if stale {
+            let text = serde_json::to_string_pretty(&tombstone(&uid, &at))? + "\n";
+            std::fs::write(&path, text)
+                .with_context(|| format!("cannot write {}", path.display()))?;
+            report.written += 1;
+        }
+    }
+    for (uid, m) in local {
+        let path = folder.join(format!("{uid}.json"));
+        let current = read(&path);
+        if current
+            .as_ref()
+            // A secret the file holds that this build redacts is written
+            // over, though the memory did not change.
+            .is_some_and(|v| !is_tombstone(v) && file_content_as_is(v) == content(&m))
+        {
             continue;
         }
         let text = serde_json::to_string_pretty(&record(&uid, &m))? + "\n";
@@ -306,27 +573,240 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
+        // `--quiet` git reports a conflict on stdout, not stderr.
+        let said = [&out.stderr, &out.stdout]
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
         bail!(
             "git {} failed: {}",
             args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
+            if said.is_empty() { "no message" } else { &said }
         )
     }
+}
+
+/// What the one remote of a repository without an upstream holds.
+enum Lone {
+    /// No branch yet: publish ours there.
+    Empty(String),
+    /// The branch to follow: `remote/branch`, the one HEAD is on.
+    Branch(String),
+    /// Could not be reached (offline): this run syncs the folder only.
+    Unreachable(String),
+}
+
+/// The one remote of a repository without an upstream (a fresh clone of an
+/// empty repository, or one made with `git init` and `git remote add`), and
+/// what to do with it. When the remote's branch has another name than ours
+/// (`main` there, `master` here), a repository with no commit yet moves
+/// HEAD to the remote's; one with commits stops with a message, since
+/// pushing ours would leave two branches that never meet.
+fn lone_remote(dir: &Path) -> Result<Option<Lone>> {
+    let Ok(remotes) = git(dir, &["remote"]) else {
+        return Ok(None);
+    };
+    let mut names = remotes.lines();
+    let Some(remote) = names.next().map(str::to_string) else {
+        return Ok(None);
+    };
+    if names.next().is_some() {
+        return Ok(None);
+    }
+    let Ok(branch) = git(dir, &["symbolic-ref", "--short", "HEAD"]) else {
+        return Ok(None);
+    };
+    if let Err(e) = git(dir, &["fetch", "--quiet", &remote]) {
+        return Ok(Some(Lone::Unreachable(format!("{e:#}"))));
+    }
+    let tip = |b: &str| format!("{remote}/{b}");
+    let exists = |b: &str| git(dir, &["rev-parse", "--verify", "--quiet", &tip(b)]).is_ok();
+    if exists(&branch) {
+        return Ok(Some(Lone::Branch(tip(&branch))));
+    }
+    let theirs: Vec<String> = git(dir, &["ls-remote", "--heads", &remote])?
+        .lines()
+        .filter_map(|l| l.split_once("refs/heads/").map(|(_, b)| b.to_string()))
+        .collect();
+    if theirs.is_empty() {
+        return Ok(Some(Lone::Empty(remote)));
+    }
+    // The remote's default branch, or its only one.
+    let default = git(dir, &["ls-remote", "--symref", &remote, "HEAD"])
+        .ok()
+        .and_then(|t| {
+            t.lines()
+                .find_map(|l| l.strip_prefix("ref: refs/heads/"))
+                .and_then(|l| l.split('\t').next())
+                .map(str::to_string)
+        })
+        .filter(|b| theirs.contains(b))
+        .or_else(|| (theirs.len() == 1).then(|| theirs[0].clone()));
+    let born = git(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
+    match default {
+        Some(b) if !born && exists(&b) => {
+            git(dir, &["symbolic-ref", "HEAD", &format!("refs/heads/{b}")])?;
+            Ok(Some(Lone::Branch(tip(&b))))
+        }
+        Some(b) => bail!(
+            "{remote} has branch {b} and this repository is on {branch}; pushing would \
+             leave two branches that never meet. Rename this one (git -C {} branch -m {b}) \
+             and sync again.",
+            dir.display()
+        ),
+        None => bail!(
+            "{remote} has branches {} but not {branch}; check out the one to sync with \
+             and sync again.",
+            theirs.join(", ")
+        ),
+    }
+}
+
+/// Start a branch with no commit at `tip` and bring its files into the
+/// folder (files already here stay; they are named by uid).
+fn start_at(dir: &Path, tip: &str) -> Result<()> {
+    let branch = git(dir, &["symbolic-ref", "HEAD"])?;
+    git(dir, &["update-ref", &branch, tip])?;
+    git(dir, &["reset", "--quiet"])?;
+    if git(dir, &["ls-tree", "--name-only", "HEAD", "memories"]).is_ok_and(|t| !t.is_empty()) {
+        git(dir, &["checkout", "--quiet", "--", "memories"])?;
+    }
+    Ok(())
+}
+
+/// Merge `tip` into HEAD. Conflicts in memory files are settled by taking
+/// the incoming file whole (or its deletion): this store still holds our
+/// version, and the sync that follows weighs the two (last writer wins) and
+/// writes the winner back. Hunk-level merging could mix two versions into
+/// one record. Any other conflict aborts the merge; nothing is changed.
+fn merge(dir: &Path, tip: &str) -> Result<Option<usize>> {
+    let unrelated = git(dir, &["merge-base", "HEAD", tip]).is_err();
+    let mut args = vec!["merge", "--no-edit", "--quiet"];
+    if unrelated {
+        // Two machines that started apart; files are named by uid, so
+        // their histories merge safely.
+        args.push("--allow-unrelated-histories");
+    }
+    args.push(tip);
+    let Err(e) = git(dir, &args) else {
+        return Ok(None);
+    };
+    // Paths from `dir`, which may be a folder inside a larger repository.
+    let conflicted: Vec<String> = git(
+        dir,
+        &["diff", "--name-only", "--relative", "--diff-filter=U"],
+    )
+    .unwrap_or_default()
+    .lines()
+    .map(str::to_string)
+    .collect();
+    let ours = |f: &String| f.starts_with("memories/") && f.ends_with(".json");
+    let settled = !conflicted.is_empty()
+        && conflicted.iter().all(ours)
+        && conflicted
+            .iter()
+            .try_for_each(|f| {
+                let theirs = git(dir, &["ls-files", "-u", "--", f])?
+                    .lines()
+                    .any(|l| l.split_whitespace().nth(2) == Some("3"));
+                if theirs {
+                    git(dir, &["checkout", "--theirs", "--", f])?;
+                    git(dir, &["add", "--", f])?;
+                } else {
+                    git(dir, &["rm", "--quiet", "--", f])?;
+                }
+                anyhow::Ok(())
+            })
+            .and_then(|()| git(dir, &["commit", "--no-edit", "--quiet"]))
+            .is_ok();
+    if settled {
+        return Ok(Some(conflicted.len()));
+    }
+    let _ = git(dir, &["merge", "--abort"]);
+    let files = if conflicted.is_empty() {
+        String::new()
+    } else {
+        format!("\nConflicting files: {}", conflicted.join(", "))
+    };
+    bail!(
+        "{e:#}{files}\nNothing was changed. Resolve it in {} and sync again.",
+        dir.display()
+    )
 }
 
 /// Sync through `dir`; when it is a git repository, pull first and commit
 /// (and push) after.
 pub fn sync(store: &Store, dir: &Path) -> Result<SyncReport> {
     let repo = git(dir, &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|s| s == "true");
-    let upstream = repo && git(dir, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_ok();
+    let born = || git(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
+    let mut upstream = repo && git(dir, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_ok();
     let mut steps = Vec::new();
-    if upstream {
-        if let Err(e) = git(dir, &["pull", "--no-rebase", "--no-edit", "--quiet"]) {
-            let _ = git(dir, &["merge", "--abort"]);
-            bail!(
-                "{e:#}\nNothing was changed. Resolve it in {} and sync again.",
-                dir.display()
-            );
+    // Without an upstream but with one remote: follow its branch when it
+    // has one (another machine synced first), else publish ours after the
+    // commit. The upstream is set only once the merge went through, so a
+    // failed one leaves the repository as it was.
+    let mut publish_to = None;
+    let mut follow = None;
+    // Offline, the folder is still synced and committed; pull and push
+    // wait for a run that reaches the remote.
+    let mut offline = None;
+    if repo && !upstream {
+        match lone_remote(dir)? {
+            Some(Lone::Empty(remote)) => publish_to = Some(remote),
+            Some(Lone::Branch(tip)) => follow = Some(tip),
+            Some(Lone::Unreachable(e)) => offline = Some(e),
+            None => {}
+        }
+    }
+    // Changes a failed commit left in the folder (a hook refused it, no
+    // identity set) go in a commit of their own first; otherwise the merge
+    // refuses to overwrite them on every run. They came from the store,
+    // which still holds them.
+    if repo && born() && dir.join("memories").is_dir() {
+        git(dir, &["add", "--all", "--", "memories"])?;
+        if git(dir, &["diff", "--cached", "--quiet", "--", "memories"]).is_err() {
+            git(
+                dir,
+                &[
+                    "commit",
+                    "--quiet",
+                    "-m",
+                    "muistio sync: changes left by an earlier run",
+                    "--",
+                    "memories",
+                ],
+            )?;
+            steps.push("committed what an earlier run left".to_string());
+        }
+    }
+    let tip = match &follow {
+        Some(tip) => Some(tip.clone()),
+        None if upstream => match git(dir, &["fetch", "--quiet"]) {
+            Ok(_) => Some("@{upstream}".to_string()),
+            Err(e) => {
+                offline = Some(format!("{e:#}"));
+                None
+            }
+        },
+        None => None,
+    };
+    if let Some(e) = &offline {
+        steps.push(format!("remote not reached, not pulled or pushed ({e})"));
+    }
+    if let Some(tip) = &tip {
+        if !born() {
+            start_at(dir, tip)?;
+        } else if let Some(n) = merge(dir, tip)? {
+            steps.push(format!(
+                "merged ({n} conflicting memory files: the later version is kept)"
+            ));
+        }
+        if follow.is_some() {
+            git(dir, &["branch", &format!("--set-upstream-to={tip}")])?;
+            upstream = true;
+            steps.push(format!("tracking {tip}"));
         }
         steps.push("pulled".to_string());
     }
@@ -336,18 +816,29 @@ pub fn sync(store: &Store, dir: &Path) -> Result<SyncReport> {
         let staged = git(dir, &["diff", "--cached", "--quiet", "--", "memories"]).is_err();
         if staged {
             let message = format!(
-                "muistio sync: {} written, {} created, {} updated, {} retired",
-                report.written, report.created, report.updated, report.retired
+                "muistio sync: {} written, {} created, {} updated, {} retired, {} deleted",
+                report.written, report.created, report.updated, report.retired, report.deleted
             );
             git(
                 dir,
                 &["commit", "--quiet", "-m", &message, "--", "memories"],
             )?;
             steps.push("committed".to_string());
-            if upstream {
+        }
+        // Push whatever the upstream lacks, not only this run's commit: a
+        // push rejected last time (another machine pushed first) left
+        // commits that the pull above has now merged.
+        if upstream && offline.is_none() {
+            let ahead = git(dir, &["rev-list", "--count", "@{upstream}..HEAD"])?;
+            if ahead != "0" {
                 git(dir, &["push", "--quiet"])?;
                 steps.push("pushed".to_string());
             }
+        } else if let Some(remote) = publish_to
+            && git(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok()
+        {
+            git(dir, &["push", "--quiet", "--set-upstream", &remote, "HEAD"])?;
+            steps.push(format!("pushed to {remote}"));
         }
     }
     report.git = steps;
@@ -533,12 +1024,68 @@ mod tests {
         let a = Store::open_in_memory().unwrap();
         let b = Store::open_in_memory().unwrap();
         gate::write(&a, &note("From A", None), Approval::Explicit).unwrap();
-        // A's first sync commits; its first push creates the branch.
+        // A clone of the empty remote: the first sync publishes the branch.
         let clone_a = clone("a");
         let r = sync(&a, &clone_a).unwrap();
-        assert_eq!(r.git, vec!["committed"]);
-        run(&clone_a, &["push", "-q", "-u", "origin", "HEAD"]);
+        assert_eq!(r.git, vec!["committed", "pushed to origin"]);
         let clones = [clone_a, clone("b")];
+
+        // A third machine that made its own repository and only added the
+        // remote: it follows the remote's branch and merges its history.
+        let c = Store::open_in_memory().unwrap();
+        gate::write(&c, &note("From C", None), Approval::Explicit).unwrap();
+        let own = root.path().join("c");
+        std::fs::create_dir_all(&own).unwrap();
+        run(&own, &["init", "-q"]);
+        for (k, v) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgsign", "false"),
+        ] {
+            run(&own, &["config", k, v]);
+        }
+        let branch = String::from_utf8(
+            Command::new("git")
+                .arg("-C")
+                .arg(&clones[0])
+                .args(["symbolic-ref", "--short", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        run(&own, &["checkout", "-q", "-b", branch.trim()]);
+        // C synced on its own first (a local history), then got the remote.
+        assert_eq!(sync(&c, &own).unwrap().git, vec!["committed"]);
+        run(&own, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        let r = sync(&c, &own).unwrap();
+        assert_eq!(r.created, 1, "{r:?}");
+        assert!(r.git.contains(&"pushed".to_string()), "{:?}", r.git);
+        assert_eq!(sync(&a, &clones[0]).unwrap().created, 1, "A gets C's note");
+        // D has a new repository with no commit yet.
+        let d = Store::open_in_memory().unwrap();
+        let fresh = root.path().join("d");
+        std::fs::create_dir_all(&fresh).unwrap();
+        run(&fresh, &["init", "-q"]);
+        for (k, v) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgsign", "false"),
+        ] {
+            run(&fresh, &["config", k, v]);
+        }
+        run(&fresh, &["checkout", "-q", "-b", branch.trim()]);
+        run(
+            &fresh,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        let r = sync(&d, &fresh).unwrap();
+        assert_eq!(r.created, 2, "{r:?}");
+        assert_eq!(titles(&d), titles(&a));
+        let gone = c.list(&ListFilter::default()).unwrap()[0].id;
+        c.delete(gone).unwrap();
+        sync(&c, &own).unwrap();
+        sync(&a, &clones[0]).unwrap();
 
         gate::write(&b, &note("From B", None), Approval::Explicit).unwrap();
         let r = sync(&b, &clones[1]).unwrap();
@@ -549,8 +1096,8 @@ mod tests {
         let r = sync(&a, &clones[0]).unwrap();
         assert_eq!(r.git, vec!["pulled"], "nothing new to commit");
 
-        // B committed a change by hand that conflicts with A's next push:
-        // the sync fails, leaves no half-done merge, and changes nothing.
+        // A memory file edited by hand on both sides: the merge takes the
+        // incoming file and the store puts its own version back.
         let file = std::fs::read_dir(clones[1].join("memories"))
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -567,12 +1114,889 @@ mod tests {
         run(&clones[0], &["commit", "-q", "-am", "by hand"]);
         run(&clones[0], &["push", "-q"]);
         let before = titles(&b);
+        let r = sync(&b, &clones[1]).unwrap();
+        assert!(r.git[0].starts_with("merged (1 conflicting"), "{:?}", r.git);
+        assert_eq!(titles(&b), before);
+        let text = std::fs::read_to_string(clones[1].join("memories").join(&name)).unwrap();
+        assert!(
+            text.contains("\"uid\""),
+            "the store wrote the memory back: {text}"
+        );
+        sync(&a, &clones[0]).unwrap();
+        assert_eq!(titles(&a), before);
+
+        // A conflict in any other file: the sync fails, leaves no half-done
+        // merge, and changes nothing.
+        std::fs::write(clones[1].join("notes.txt"), "B\n").unwrap();
+        run(&clones[1], &["add", "notes.txt"]);
+        run(&clones[1], &["commit", "-q", "-m", "by hand"]);
+        sync(&a, &clones[0]).unwrap();
+        std::fs::write(clones[0].join("notes.txt"), "A\n").unwrap();
+        run(&clones[0], &["add", "notes.txt"]);
+        run(&clones[0], &["commit", "-q", "-m", "by hand"]);
+        run(&clones[0], &["push", "-q"]);
         let err = sync(&b, &clones[1]).unwrap_err().to_string();
         assert!(err.contains("Nothing was changed"), "{err}");
+        assert!(err.contains("Conflicting files: notes.txt"), "{err}");
         assert!(
             !clones[1].join(".git").join("MERGE_HEAD").exists(),
             "merge left half done"
         );
         assert_eq!(titles(&b), before);
+
+        // Commits a rejected push left behind are pushed by the next sync,
+        // even one with nothing new to commit.
+        run(&clones[1], &["reset", "-q", "--hard", "@{upstream}"]);
+        sync(&b, &clones[1]).unwrap();
+        std::fs::write(clones[1].join("memories").join("extra.txt"), "x\n").unwrap();
+        run(&clones[1], &["add", "memories"]);
+        run(&clones[1], &["commit", "-q", "-m", "left unpushed"]);
+        let r = sync(&b, &clones[1]).unwrap();
+        assert!(r.git.contains(&"pushed".to_string()), "{:?}", r.git);
+    }
+
+    /// A git repository of its own in `root/name` on `branch`, with an
+    /// identity for commits.
+    fn own_repo(root: &Path, name: &str, branch: &str) -> PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        run(&["init", "-q"]);
+        run(&["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")]);
+        for (k, v) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgsign", "false"),
+        ] {
+            run(&["config", k, v]);
+        }
+        dir
+    }
+
+    fn git_out(dir: &Path, args: &[&str]) -> String {
+        git(dir, args).unwrap()
+    }
+
+    #[test]
+    fn machines_that_imported_one_note_apart_meet_through_a_remote() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let remote = root.path().join("remote.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        git(&remote, &["init", "-q", "--bare"]).unwrap();
+        let url = remote.to_str().unwrap();
+        // The same imported note (one uid from its source key), a version
+        // on each machine, each synced into its own repository first.
+        let [e, f] = std::array::from_fn(|_| Store::open_in_memory().unwrap());
+        let key = Some("claude-memory:deploy.md");
+        gate::write(&e, &note("Deploy", key), Approval::Explicit).unwrap();
+        tick();
+        let later = NewMemory {
+            body: "the version written later".into(),
+            ..note("Deploy", key)
+        };
+        gate::write(&f, &later, Approval::Explicit).unwrap();
+        let (re, rf) = (
+            own_repo(root.path(), "e", "main"),
+            own_repo(root.path(), "f", "main"),
+        );
+        sync(&e, &re).unwrap();
+        sync(&f, &rf).unwrap();
+        git(&re, &["remote", "add", "origin", url]).unwrap();
+        git(&rf, &["remote", "add", "origin", url]).unwrap();
+        assert!(
+            sync(&e, &re)
+                .unwrap()
+                .git
+                .contains(&"pushed to origin".to_string())
+        );
+        // Unrelated histories with the same file on both: settled, then
+        // every later sync works as usual.
+        let r = sync(&f, &rf).unwrap();
+        assert!(r.git.iter().any(|s| s.starts_with("merged")), "{:?}", r.git);
+        for _ in 0..2 {
+            sync(&f, &rf).unwrap();
+            sync(&e, &re).unwrap();
+        }
+        for s in [&e, &f] {
+            assert_eq!(only(s).body, "the version written later");
+        }
+    }
+
+    #[test]
+    fn a_branch_named_apart_from_the_remotes_is_not_pushed_beside_it() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let remote = root.path().join("remote.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        git(&remote, &["init", "-q", "--bare"]).unwrap();
+        let url = remote.to_str().unwrap();
+        let [g, h, k] = std::array::from_fn(|_| Store::open_in_memory().unwrap());
+        gate::write(&g, &note("From G", None), Approval::Explicit).unwrap();
+        let rg = own_repo(root.path(), "g", "main");
+        git(&rg, &["remote", "add", "origin", url]).unwrap();
+        sync(&g, &rg).unwrap();
+        // H has commits on `master`: it stops and says what to do.
+        gate::write(&h, &note("From H", None), Approval::Explicit).unwrap();
+        let rh = own_repo(root.path(), "h", "master");
+        sync(&h, &rh).unwrap();
+        git(&rh, &["remote", "add", "origin", url]).unwrap();
+        let err = sync(&h, &rh).unwrap_err().to_string();
+        assert!(err.contains("branch -m main"), "{err}");
+        let heads = git_out(&rg, &["ls-remote", "--heads", "origin"]);
+        assert!(!heads.contains("master"), "{heads}");
+        assert!(git(&rh, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_err());
+        // Renamed as told, it syncs.
+        git(&rh, &["branch", "-m", "main"]).unwrap();
+        sync(&h, &rh).unwrap();
+        assert_eq!(titles(&h).len(), 2);
+        // K has no commit yet: it moves to the remote's branch.
+        let rk = own_repo(root.path(), "k", "master");
+        git(&rk, &["remote", "add", "origin", url]).unwrap();
+        sync(&k, &rk).unwrap();
+        assert_eq!(git_out(&rk, &["symbolic-ref", "--short", "HEAD"]), "main");
+        assert_eq!(titles(&k), titles(&h));
+    }
+
+    /// Edit the one memory in `store`, stamped now.
+    fn edit_only(store: &Store, body: &str) {
+        let m = only(store);
+        let new = NewMemory {
+            kind: m.kind,
+            title: m.title.clone(),
+            body: body.into(),
+            project: m.project.clone(),
+            anchors: Vec::new(),
+            source_key: m.source_key.clone(),
+            aliases: m.aliases.clone(),
+        };
+        store::update_memory(store.connection(), m.id, &new, store::Aliases::Replace).unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE memory SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+                [],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_file_from_a_build_that_redacts_less_is_not_rewritten_back_and_forth() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Store::open_in_memory().unwrap();
+        let new = NewMemory {
+            body: "call it with Bearer 0123456789abcdefXYZ".into(),
+            ..note("Api", None)
+        };
+        gate::write(&a, &new, Approval::Explicit).unwrap();
+        sync_files(&a, dir.path()).unwrap();
+        // An older build, which did not redact this token, wrote the file
+        // with the raw text under the same stamp.
+        let path = std::fs::read_dir(dir.path().join("memories"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[REDACTED:bearer-token]"));
+        std::fs::write(
+            &path,
+            text.replace("[REDACTED:bearer-token]", "0123456789abcdefXYZ"),
+        )
+        .unwrap();
+        // Our version is the same memory: nothing changes in the store, and
+        // the file is redacted again once, then left alone.
+        let r = sync_files(&a, dir.path()).unwrap();
+        assert_eq!((r.updated, r.written), (0, 1));
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("0123456789abcdefXYZ")
+        );
+        quiet(&a, dir.path());
+    }
+
+    #[test]
+    fn a_first_sync_into_a_clone_with_other_files_works() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let remote = root.path().join("remote.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        git(&remote, &["init", "-q", "--bare"]).unwrap();
+        let url = remote.to_str().unwrap();
+        // The remote's only commit is a README (made on its web page), on
+        // its default branch, so the clone has a commit and an upstream.
+        git(&remote, &["symbolic-ref", "HEAD", "refs/heads/main"]).unwrap();
+        let seed = own_repo(root.path(), "seed", "main");
+        std::fs::write(seed.join("README.md"), "notes\n").unwrap();
+        git(&seed, &["add", "README.md"]).unwrap();
+        git(&seed, &["commit", "-q", "-m", "init"]).unwrap();
+        git(&seed, &["remote", "add", "origin", url]).unwrap();
+        git(&seed, &["push", "-q", "-u", "origin", "main"]).unwrap();
+        git(root.path(), &["clone", "-q", url, "clone"]).unwrap();
+        let clone = root.path().join("clone");
+        for (k, v) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&clone, &["config", k, v]).unwrap();
+        }
+        let a = Store::open_in_memory().unwrap();
+        gate::write(&a, &note("First", None), Approval::Explicit).unwrap();
+        let r = sync(&a, &clone).unwrap();
+        assert!(r.git.contains(&"pushed".to_string()), "{:?}", r.git);
+    }
+
+    #[test]
+    fn a_refused_commit_or_an_offline_run_does_not_stop_later_syncs() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let remote = root.path().join("remote.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        git(&remote, &["init", "-q", "--bare"]).unwrap();
+        let url = remote.to_str().unwrap();
+        let [e, f] = std::array::from_fn(|_| Store::open_in_memory().unwrap());
+        gate::write(&e, &note("Shared", None), Approval::Explicit).unwrap();
+        let (re, rf) = (
+            own_repo(root.path(), "e", "main"),
+            own_repo(root.path(), "f", "main"),
+        );
+        git(&re, &["remote", "add", "origin", url]).unwrap();
+        git(&rf, &["remote", "add", "origin", url]).unwrap();
+        sync(&e, &re).unwrap();
+        sync(&f, &rf).unwrap();
+        // F's commit is refused (a hook); E then changes the same memory.
+        let hook = rf.join(".git").join("hooks").join("pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        tick();
+        edit_only(&f, "edited on F");
+        assert!(sync(&f, &rf).is_err());
+        std::fs::remove_file(&hook).unwrap();
+        tick();
+        edit_only(&e, "edited on E, later");
+        sync(&e, &re).unwrap();
+        let r = sync(&f, &rf).unwrap();
+        assert!(
+            r.git
+                .contains(&"committed what an earlier run left".to_string()),
+            "{:?}",
+            r.git
+        );
+        sync(&e, &re).unwrap();
+        for s in [&e, &f] {
+            assert_eq!(only(s).body, "edited on E, later");
+        }
+        // Offline: the folder is synced and committed; the next run that
+        // reaches the remote pushes it.
+        let away = root.path().join("remote.away");
+        std::fs::rename(&remote, &away).unwrap();
+        tick();
+        edit_only(&f, "edited on F, offline");
+        let r = sync(&f, &rf).unwrap();
+        assert!(
+            r.git.iter().any(|s| s.starts_with("remote not reached")),
+            "{:?}",
+            r.git
+        );
+        assert!(r.git.contains(&"committed".to_string()), "{:?}", r.git);
+        std::fs::rename(&away, &remote).unwrap();
+        assert!(sync(&f, &rf).unwrap().git.contains(&"pushed".to_string()));
+        sync(&e, &re).unwrap();
+        assert_eq!(only(&e).body, "edited on F, offline");
+    }
+
+    #[test]
+    fn a_sync_folder_inside_a_larger_repository_settles_its_conflicts() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let remote = root.path().join("remote.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        git(&remote, &["init", "-q", "--bare"]).unwrap();
+        let url = remote.to_str().unwrap();
+        let [e, f] = std::array::from_fn(|_| Store::open_in_memory().unwrap());
+        gate::write(&e, &note("Shared", None), Approval::Explicit).unwrap();
+        let (re, rf) = (
+            own_repo(root.path(), "e", "main"),
+            own_repo(root.path(), "f", "main"),
+        );
+        git(&re, &["remote", "add", "origin", url]).unwrap();
+        git(&rf, &["remote", "add", "origin", url]).unwrap();
+        let (se, sf) = (
+            re.join("notes").join("muistio"),
+            rf.join("notes").join("muistio"),
+        );
+        std::fs::create_dir_all(&se).unwrap();
+        std::fs::create_dir_all(&sf).unwrap();
+        sync(&e, &se).unwrap();
+        sync(&f, &sf).unwrap();
+        // The same memory file edited by hand on both sides.
+        let name = std::fs::read_dir(se.join("memories"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .file_name();
+        for (dir, text) in [(&sf, "by hand on F\n"), (&se, "by hand on E\n")] {
+            std::fs::write(dir.join("memories").join(&name), text).unwrap();
+            git(dir, &["commit", "-q", "-am", "by hand"]).unwrap();
+        }
+        git(&se, &["push", "-q"]).unwrap();
+        let r = sync(&f, &sf).unwrap();
+        assert!(r.git.iter().any(|s| s.starts_with("merged")), "{:?}", r.git);
+        sync(&e, &se).unwrap();
+        for s in [&e, &f] {
+            assert_eq!(only(s).body, "Shared, in full");
+        }
+    }
+
+    fn json_files(dir: &Path) -> Vec<Value> {
+        let mut v: Vec<Value> = std::fs::read_dir(dir.join("memories"))
+            .unwrap()
+            .map(|e| {
+                serde_json::from_str(&std::fs::read_to_string(e.unwrap().path()).unwrap()).unwrap()
+            })
+            .collect();
+        v.sort_by_key(|f| f["uid"].as_str().unwrap_or("").to_string());
+        v
+    }
+
+    fn quiet(store: &Store, dir: &Path) {
+        for _ in 0..2 {
+            let r = sync_files(store, dir).unwrap();
+            assert_eq!(
+                (r.created, r.updated, r.retired, r.deleted, r.written),
+                (0, 0, 0, 0, 0),
+                "settled: {r:?}"
+            );
+        }
+    }
+
+    fn only(store: &Store) -> Memory {
+        let all = store
+            .list(&ListFilter {
+                statuses: vec![Status::Active, Status::Suspect, Status::Retired],
+                limit: 10,
+                ..ListFilter::default()
+            })
+            .unwrap();
+        assert_eq!(all.len(), 1, "{all:?}");
+        all.into_iter().next().unwrap()
+    }
+
+    fn tick() {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+
+    #[test]
+    fn a_note_written_on_two_machines_becomes_one_and_stays_in_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (
+            Store::open_in_memory().unwrap(),
+            Store::open_in_memory().unwrap(),
+        );
+        gate::write(&a, &note("Same title", None), Approval::Explicit).unwrap();
+        gate::write(&b, &note("Same title", None), Approval::Explicit).unwrap();
+        for s in [&a, &b, &a, &b] {
+            sync_files(s, dir.path()).unwrap();
+        }
+        assert_eq!(json_files(dir.path()).len(), 1, "one file for the pair");
+        quiet(&a, dir.path());
+        quiet(&b, dir.path());
+        tick();
+        a.retire(only(&a).id, Some("obsolete")).unwrap();
+        sync_files(&a, dir.path()).unwrap();
+        assert_eq!(sync_files(&b, dir.path()).unwrap().retired, 1);
+        assert_eq!(only(&b).status, Status::Retired);
+    }
+
+    fn bodies(store: &Store) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = store
+            .list(&ListFilter {
+                statuses: vec![Status::Active, Status::Suspect, Status::Retired],
+                limit: 100,
+                ..ListFilter::default()
+            })
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.body, m.status.as_str().to_string()))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn notes_that_share_only_a_title_stay_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b, c, d] = std::array::from_fn(|_| Store::open_in_memory().unwrap());
+        let with = |title: &str, body: &str| NewMemory {
+            body: body.into(),
+            ..note(title, None)
+        };
+        let put = |s: &Store, title: &str, body: &str| {
+            gate::write(s, &with(title, body), Approval::Explicit)
+                .unwrap()
+                .id()
+        };
+        // Two notes under one title on A; another on B.
+        put(&a, "Deploy", "deploy with the script");
+        put(&a, "Deploy", "deploy on Fridays never");
+        put(&b, "Deploy", "deploy from the main branch");
+        // A merge on C leaves the loser retired under the kept one's title;
+        // D has its own active note under that title, and one identical to
+        // the retired one.
+        put(&c, "Run the linter", "run it before a commit");
+        let loser = put(&c, "Run the linter", "run it in CI");
+        c.retire(loser, Some("merged")).unwrap();
+        put(&d, "Run the linter", "run it on save");
+        put(&d, "Run the linter", "run it in CI");
+        for s in [&a, &b, &c, &d, &a, &b, &c, &d] {
+            sync_files(s, dir.path()).unwrap();
+        }
+        let want = vec![
+            (
+                "deploy from the main branch".to_string(),
+                "active".to_string(),
+            ),
+            ("deploy on Fridays never".into(), "active".into()),
+            ("deploy with the script".into(), "active".into()),
+            ("run it before a commit".into(), "active".into()),
+            ("run it in CI".into(), "active".into()),
+            ("run it in CI".into(), "retired".into()),
+            ("run it on save".into(), "active".into()),
+        ];
+        for s in [&a, &b, &c, &d] {
+            assert_eq!(bodies(s), want);
+            quiet(s, dir.path());
+        }
+        assert_eq!(json_files(dir.path()).len(), want.len());
+    }
+
+    #[test]
+    fn a_note_written_again_after_an_edit_elsewhere_takes_the_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b, c] = std::array::from_fn(|_| Store::open_in_memory().unwrap());
+        gate::write(&a, &note("Same", None), Approval::Explicit).unwrap();
+        sync_files(&a, dir.path()).unwrap();
+        // C takes A's note and edits it; B wrote the same note on its own.
+        sync_files(&c, dir.path()).unwrap();
+        tick();
+        let edited = NewMemory {
+            body: "edited on C".into(),
+            ..note("Same", None)
+        };
+        store::update_memory(
+            c.connection(),
+            only(&c).id,
+            &edited,
+            store::Aliases::Replace,
+        )
+        .unwrap();
+        c.connection()
+            .execute(
+                "UPDATE memory SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+                [],
+            )
+            .unwrap();
+        sync_files(&c, dir.path()).unwrap();
+        // B writes the first version again, after C's edit.
+        tick();
+        gate::write(&b, &note("Same", None), Approval::Explicit).unwrap();
+        for s in [&b, &a, &c, &b, &a] {
+            sync_files(s, dir.path()).unwrap();
+        }
+        for s in [&a, &b, &c] {
+            assert_eq!(only(s).body, "edited on C");
+            quiet(s, dir.path());
+        }
+    }
+
+    #[test]
+    fn a_change_to_a_note_written_on_two_machines_reaches_both() {
+        for op in ["delete", "retire", "edit"] {
+            for first_a in [true, false] {
+                for change_on_a in [true, false] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let [a, b] = std::array::from_fn(|_| Store::open_in_memory().unwrap());
+                    gate::write(&a, &note("Same", None), Approval::Explicit).unwrap();
+                    gate::write(&b, &note("Same", None), Approval::Explicit).unwrap();
+                    let (one, two) = if first_a { (&a, &b) } else { (&b, &a) };
+                    sync_files(one, dir.path()).unwrap();
+                    sync_files(two, dir.path()).unwrap();
+                    assert_eq!(json_files(dir.path()).len(), 1, "one memory");
+                    let (x, y) = if change_on_a { (&a, &b) } else { (&b, &a) };
+                    tick();
+                    let id = only(x).id;
+                    match op {
+                        "delete" => assert!(x.delete(id).unwrap()),
+                        "retire" => {
+                            x.retire(id, Some("obsolete")).unwrap();
+                        }
+                        _ => {
+                            let edited = NewMemory {
+                                body: "edited".into(),
+                                ..note("Same", None)
+                            };
+                            store::update_memory(
+                                x.connection(),
+                                id,
+                                &edited,
+                                store::Aliases::Replace,
+                            )
+                            .unwrap();
+                            x.connection()
+                                .execute(
+                                    "UPDATE memory SET updated_at = \
+                                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+                                    [],
+                                )
+                                .unwrap();
+                        }
+                    }
+                    for s in [x, y, x, y] {
+                        sync_files(s, dir.path()).unwrap();
+                    }
+                    let case = format!("{op}, first_a {first_a}, on_a {change_on_a}");
+                    for s in [&a, &b] {
+                        match op {
+                            "delete" => assert!(bodies(s).is_empty(), "{case}"),
+                            "retire" => assert_eq!(only(s).status, Status::Retired, "{case}"),
+                            _ => assert_eq!(only(s).body, "edited", "{case}"),
+                        }
+                        quiet(s, dir.path());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_written_before_a_retirement_or_deletion_elsewhere_follows_it() {
+        for retire in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let [a, b] = std::array::from_fn(|_| Store::open_in_memory().unwrap());
+            gate::write(&a, &note("Same", None), Approval::Explicit).unwrap();
+            gate::write(&b, &note("Same", None), Approval::Explicit).unwrap();
+            sync_files(&a, dir.path()).unwrap();
+            tick();
+            let id = only(&a).id;
+            if retire {
+                a.retire(id, Some("obsolete")).unwrap();
+            } else {
+                a.delete(id).unwrap();
+            }
+            sync_files(&a, dir.path()).unwrap();
+            // B syncs for the first time only now.
+            for s in [&b, &a, &b] {
+                sync_files(s, dir.path()).unwrap();
+            }
+            for s in [&a, &b] {
+                if retire {
+                    assert_eq!(only(s).status, Status::Retired);
+                } else {
+                    assert!(bodies(s).is_empty());
+                }
+                quiet(s, dir.path());
+            }
+            // Written again after that: a new note.
+            tick();
+            gate::write(&b, &note("Same", None), Approval::Explicit).unwrap();
+            for s in [&b, &a] {
+                sync_files(s, dir.path()).unwrap();
+            }
+            let live = |s: &Store| s.list(&ListFilter::default()).unwrap().len();
+            assert_eq!((live(&a), live(&b)), (1, 1));
+        }
+    }
+
+    #[test]
+    fn a_copy_edited_before_its_first_sync_keeps_the_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b] = std::array::from_fn(|_| Store::open_in_memory().unwrap());
+        gate::write(&a, &note("Same", None), Approval::Explicit).unwrap();
+        sync_files(&a, dir.path()).unwrap();
+        tick();
+        let id = gate::write(&b, &note("Same", None), Approval::Explicit)
+            .unwrap()
+            .id();
+        tick();
+        gate::edit_aliases(&b, id, &["added on B".into()], &[], false).unwrap();
+        for s in [&b, &a, &b] {
+            sync_files(s, dir.path()).unwrap();
+        }
+        for s in [&a, &b] {
+            assert!(only(s).aliases.contains(&"added on B".to_string()));
+            quiet(s, dir.path());
+        }
+    }
+
+    #[test]
+    fn a_store_restored_from_an_export_is_the_same_memories_to_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b, fresh] = std::array::from_fn(|_| Store::open_in_memory().unwrap());
+        for t in ["Kept", "Deleted", "Retired"] {
+            gate::write(&a, &note(t, None), Approval::Explicit).unwrap();
+        }
+        sync_files(&a, dir.path()).unwrap();
+        tick();
+        let by = |s: &Store, t: &str| {
+            s.list(&ListFilter::default())
+                .unwrap()
+                .into_iter()
+                .find(|m| m.title == t)
+                .unwrap()
+                .id
+        };
+        // Edited after its first sync: its uid stays the first version's.
+        let kept = by(&a, "Kept");
+        let v2 = NewMemory {
+            body: "second version".into(),
+            ..note("Kept", None)
+        };
+        store::update_memory(a.connection(), kept, &v2, store::Aliases::Replace).unwrap();
+        a.connection()
+            .execute(
+                "UPDATE memory SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+                [],
+            )
+            .unwrap();
+        sync_files(&a, dir.path()).unwrap();
+        sync_files(&b, dir.path()).unwrap();
+        let export = transfer::export(&a, true).unwrap();
+        tick();
+        a.delete(by(&a, "Deleted")).unwrap();
+        a.retire(by(&a, "Retired"), Some("obsolete")).unwrap();
+        sync_files(&a, dir.path()).unwrap();
+        // A's database is lost and restored from the export.
+        transfer::restore(&fresh, &export, false).unwrap();
+        for s in [&fresh, &b, &fresh, &b] {
+            sync_files(s, dir.path()).unwrap();
+        }
+        let want = vec![
+            ("Kept".to_string(), "active".to_string()),
+            ("Retired".into(), "retired".into()),
+        ];
+        for s in [&fresh, &b] {
+            assert_eq!(titles(s), want);
+            quiet(s, dir.path());
+        }
+    }
+
+    #[test]
+    fn importing_an_old_note_does_not_beat_a_later_edit_from_another_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = tempfile::tempdir().unwrap();
+        std::fs::write(
+            notes.path().join("rule.md"),
+            "---\nname: rule\ndescription: Rule\n---\n\nbody one\n",
+        )
+        .unwrap();
+        tick();
+        let [a, b] = std::array::from_fn(|_| Store::open_in_memory().unwrap());
+        crate::import::import_dir(&a, notes.path(), None, false).unwrap();
+        sync_files(&a, dir.path()).unwrap();
+        tick();
+        edit_only(&a, "edited on A");
+        sync_files(&a, dir.path()).unwrap();
+        // B has the same, older note file and imports it before its sync.
+        crate::import::import_dir(&b, notes.path(), None, false).unwrap();
+        for s in [&b, &a, &b] {
+            sync_files(s, dir.path()).unwrap();
+        }
+        for s in [&a, &b] {
+            assert_eq!(only(s).body, "edited on A");
+        }
+    }
+
+    #[test]
+    fn a_label_changed_in_the_index_reaches_the_other_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = tempfile::tempdir().unwrap();
+        std::fs::write(
+            notes.path().join("rule.md"),
+            "---\nname: rule\ndescription: Rule\n---\n\nbody\n",
+        )
+        .unwrap();
+        let index = |label: &str| {
+            std::fs::write(
+                notes.path().join("MEMORY.md"),
+                format!("- [{label}](rule.md)\n"),
+            )
+            .unwrap();
+        };
+        index("old label");
+        let [a, b] = std::array::from_fn(|_| Store::open_in_memory().unwrap());
+        for s in [&a, &b] {
+            crate::import::import_dir(s, notes.path(), None, false).unwrap();
+            sync_files(s, dir.path()).unwrap();
+        }
+        // Only the label changes: the note file keeps its old time.
+        tick();
+        index("new label");
+        assert_eq!(
+            crate::import::import_dir(&a, notes.path(), None, false)
+                .unwrap()
+                .updated,
+            1
+        );
+        for s in [&a, &b, &a, &b] {
+            sync_files(s, dir.path()).unwrap();
+        }
+        for s in [&a, &b] {
+            assert!(
+                only(s).aliases.contains(&"new label".to_string()),
+                "{:?}",
+                only(s).aliases
+            );
+        }
+    }
+
+    #[test]
+    fn an_alias_removed_on_one_machine_is_removed_on_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, d) = (
+            Store::open_in_memory().unwrap(),
+            Store::open_in_memory().unwrap(),
+        );
+        gate::write(&c, &note("Rule", None), Approval::Explicit).unwrap();
+        sync_files(&c, dir.path()).unwrap();
+        sync_files(&d, dir.path()).unwrap();
+        tick();
+        store::set_aliases(c.connection(), only(&c).id, &["one".into()]).unwrap();
+        tick();
+        store::set_aliases(d.connection(), only(&d).id, &["two".into()]).unwrap();
+        for s in [&d, &c, &d, &c] {
+            sync_files(s, dir.path()).unwrap();
+        }
+        assert_eq!(
+            only(&c).aliases,
+            vec!["two".to_string()],
+            "the later edit, whole"
+        );
+        assert_eq!(only(&d).aliases, vec!["two".to_string()]);
+        quiet(&c, dir.path());
+        quiet(&d, dir.path());
+    }
+
+    #[test]
+    fn two_versions_with_one_stamp_settle_on_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (
+            Store::open_in_memory().unwrap(),
+            Store::open_in_memory().unwrap(),
+        );
+        gate::write(&a, &note("Rule", None), Approval::Explicit).unwrap();
+        sync_files(&a, dir.path()).unwrap();
+        sync_files(&b, dir.path()).unwrap();
+        for (s, body) in [(&a, "version a"), (&b, "version b")] {
+            s.connection()
+                .execute(
+                    "UPDATE memory SET body = ?1, updated_at = '2030-01-01T00:00:00.000Z'",
+                    [body],
+                )
+                .unwrap();
+        }
+        for s in [&a, &b, &a, &b] {
+            sync_files(s, dir.path()).unwrap();
+        }
+        assert_eq!(only(&a).body, only(&b).body);
+        quiet(&a, dir.path());
+        quiet(&b, dir.path());
+    }
+
+    #[test]
+    fn a_hard_delete_reaches_every_machine_and_is_not_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (
+            Store::open_in_memory().unwrap(),
+            Store::open_in_memory().unwrap(),
+        );
+        let id = gate::write(&a, &note("Secret plan", None), Approval::Explicit)
+            .unwrap()
+            .id();
+        sync_files(&a, dir.path()).unwrap();
+        sync_files(&b, dir.path()).unwrap();
+        tick();
+        a.delete(id).unwrap();
+        let r = sync_files(&a, dir.path()).unwrap();
+        assert_eq!(r.created, 0, "not brought back from its own file");
+        let files = json_files(dir.path());
+        assert_eq!(files.len(), 1);
+        assert!(is_tombstone(&files[0]));
+        assert!(
+            !files[0].to_string().contains("Secret plan"),
+            "no content left"
+        );
+        assert_eq!(sync_files(&b, dir.path()).unwrap().deleted, 1);
+        assert_eq!(titles(&b), Vec::<(String, String)>::new());
+        quiet(&a, dir.path());
+        quiet(&b, dir.path());
+    }
+
+    #[test]
+    fn an_edit_made_after_a_deletion_keeps_the_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (
+            Store::open_in_memory().unwrap(),
+            Store::open_in_memory().unwrap(),
+        );
+        let id = gate::write(&a, &note("Rule", None), Approval::Explicit)
+            .unwrap()
+            .id();
+        sync_files(&a, dir.path()).unwrap();
+        sync_files(&b, dir.path()).unwrap();
+        tick();
+        a.delete(id).unwrap();
+        sync_files(&a, dir.path()).unwrap();
+        tick();
+        store::set_aliases(b.connection(), only(&b).id, &["kept".into()]).unwrap();
+        assert_eq!(sync_files(&b, dir.path()).unwrap().deleted, 0);
+        assert_eq!(sync_files(&a, dir.path()).unwrap().created, 1);
+        assert_eq!(only(&a).aliases, vec!["kept".to_string()]);
+        quiet(&a, dir.path());
+        quiet(&b, dir.path());
+    }
+
+    #[test]
+    fn a_file_from_a_clock_running_ahead_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Store::open_in_memory().unwrap();
+        gate::write(&a, &note("Rule", None), Approval::Explicit).unwrap();
+        sync_files(&a, dir.path()).unwrap();
+        assert!(sync_files(&a, dir.path()).unwrap().future.is_empty());
+        let b = Store::open_in_memory().unwrap();
+        gate::write(&b, &note("Other", None), Approval::Explicit).unwrap();
+        b.connection()
+            .execute(
+                "UPDATE memory SET updated_at = '2999-01-01T00:00:00.000Z'",
+                [],
+            )
+            .unwrap();
+        sync_files(&b, dir.path()).unwrap();
+        assert_eq!(sync_files(&a, dir.path()).unwrap().future.len(), 1);
     }
 }

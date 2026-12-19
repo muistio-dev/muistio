@@ -1247,6 +1247,9 @@ fn index_compounds(store: &Store, concepts: &mut [(Vec<usize>, Vec<Atom>)]) -> R
     Ok(known)
 }
 
+/// The fewest memories IDF assumes a store holds (see [`search`]).
+pub const MIN_CORPUS: f64 = 30.0;
+
 /// Rank memories in `scope` against free text. Returns at most `limit`
 /// memories with relevance > 0, best first.
 pub fn search(
@@ -1261,7 +1264,11 @@ pub fn search(
         return Ok(Vec::new());
     }
     let (n, avg_len) = store.searchable_stats(scope)?;
-    let n = n as f64;
+    // IDF reads a small store as one of at least `MIN_CORPUS` memories. In a
+    // store of five, a word only one note has is as telling as in a store of
+    // five hundred, but ln(1 + 5/1) is far below the prompt threshold, so a
+    // new user's notes would almost never be injected.
+    let n = (n as f64).max(MIN_CORPUS);
     let expand = lexicon_enabled();
     // Per distinct term: what it matches, and the memories matching it. One
     // FTS query per term; title and alias hits are checked here, on the

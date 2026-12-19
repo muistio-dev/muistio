@@ -34,6 +34,8 @@ pub const DEFAULT_TYPES: &[&str] = &["decision", "gotcha"];
 pub struct Report {
     pub created: usize,
     pub unchanged: usize,
+    /// Deleted here with `forget --hard`: left out.
+    pub forgotten: usize,
     pub skipped: usize,
 }
 
@@ -145,6 +147,15 @@ pub fn import(
             source_key: Some(format!("{SOURCE_PREFIX}{id}")),
             aliases: vec![format!("claude-mem {obs_type}")],
         };
+        // An observation never changes: one deleted with `forget --hard`
+        // stays deleted.
+        if store
+            .deleted_source(new.source_key.as_deref().unwrap_or(""))?
+            .is_some()
+        {
+            report.forgotten += 1;
+            continue;
+        }
         let outcome = if dry_run {
             gate::preview(store, &new)
         } else {

@@ -258,9 +258,14 @@ pub struct ImportReport {
     pub index_links: usize,
     /// Note files that MEMORY.md does not link to.
     pub not_in_index: usize,
+    /// Links in MEMORY.md to a note file that is not in the directory.
+    pub missing: Vec<String>,
     pub created: usize,
     pub updated: usize,
     pub unchanged: usize,
+    /// Notes whose memory was deleted with `forget --hard` and that have
+    /// not changed since: left out.
+    pub forgotten: usize,
     pub skipped: Vec<(String, String)>,
     /// type (as written, `(none)` if missing) -> kind -> count
     pub mapping: BTreeMap<String, BTreeMap<String, usize>>,
@@ -347,6 +352,11 @@ pub fn import_dir(
     let labels = index_labels(&index);
     report.index_links = linked.len();
     report.not_in_index = files.iter().filter(|f| !linked.contains(*f)).count();
+    report.missing = linked
+        .iter()
+        .filter(|l| !files.contains(*l))
+        .cloned()
+        .collect();
     // New notes get ids in the index's order (the owner's order: it is what
     // Claude Code loads at session start), then unlinked notes by name.
     // Session start breaks ties between same-day memories by id.
@@ -374,10 +384,85 @@ pub fn import_dir(
             new.aliases =
                 store::union_aliases(&new.aliases, std::slice::from_ref(label), gate::MAX_ALIASES);
         }
-        let outcome = if dry_run {
+        // The note as read (with its index label and the project it goes
+        // to). When it is what the memory was last imported from, the note
+        // did not change: the memory is left as it is, even if it differs,
+        // since then it was edited here or by a sync from another machine
+        // after that import, and an unchanged note is no reason to undo it.
+        let key = new.source_key.clone().unwrap_or_default();
+        let hash = crate::sync::hash_hex(
+            format!(
+                "{text}\0{}\0{}",
+                labels.get(file).map_or("", String::as_str),
+                project.unwrap_or("")
+            )
+            .as_bytes(),
+        );
+        // Deleted for good from this note: it stays deleted. A note edited
+        // since is new information. A deletion that came by sync has no
+        // note behind it; the note as it is now becomes that baseline.
+        if let Some(gone) = store.deleted_source(&key)? {
+            match gone {
+                Some(h) if h != hash => {}
+                Some(_) => {
+                    report.forgotten += 1;
+                    continue;
+                }
+                None => {
+                    if !dry_run {
+                        store.set_deleted_hash(&key, &hash)?;
+                    }
+                    report.forgotten += 1;
+                    continue;
+                }
+            }
+        }
+        // A memory that came by sync and was never imported here: the note
+        // counts as changed only when its file is newer than the memory, so
+        // an import does not undo an edit made on another machine.
+        // When the note file was last written, in the store's time format.
+        let written = std::fs::metadata(dir.join(file))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| {
+                let stamp = crate::paths::utc_stamp(d.as_secs());
+                format!("{}.{:03}Z", &stamp[..19], d.subsec_millis())
+            });
+        let mut known = store.source_hash(&key)?;
+        if known.as_deref() == Some(crate::store::SYNCED)
+            && let Some(stamp) = store.stamp_by_source(&key)?
+            && let Some(written) = &written
+            && written.as_str() <= stamp.as_str()
+        {
+            if !dry_run {
+                store.set_source_hash(&key, &hash)?;
+            }
+            known = Some(hash.clone());
+        }
+        let outcome = if known.as_deref() == Some(hash.as_str()) {
+            Ok(WriteOutcome::Unchanged(0))
+        } else if dry_run {
             gate::preview(store, &new)
         } else {
             gate::write(store, &new, Approval::Explicit)
+                .and_then(|o| store.set_source_hash(&key, &hash).map(|()| o))
+                .and_then(|o| {
+                    // A new memory is dated by its note, not by this run: an
+                    // import on a machine that synced later must not beat an
+                    // edit made elsewhere after the note was written. An
+                    // update keeps this run's time: what changed (the index
+                    // label, say) may be newer than the note file, and a
+                    // stamp must never go back.
+                    if let (WriteOutcome::Created(id), Some(at)) = (&o, &written) {
+                        store.connection().execute(
+                            "UPDATE memory SET updated_at = \
+                             min(?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) WHERE id = ?1",
+                            rusqlite::params![id, at],
+                        )?;
+                    }
+                    Ok(o)
+                })
         };
         match outcome {
             Ok(WriteOutcome::Created(_)) => report.created += 1,
@@ -627,6 +712,155 @@ mod tests {
     }
 
     #[test]
+    fn a_note_deleted_for_good_is_not_imported_again_until_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rule.md");
+        std::fs::write(
+            &path,
+            "---\nname: rule\ndescription: Old rule\n---\n\nbody\n",
+        )
+        .unwrap();
+        let store = Store::open_in_memory().unwrap();
+        import_dir(&store, dir.path(), None, false).unwrap();
+        // Never synced (no uid yet), then `forget --hard`.
+        let id = store.list(&Default::default()).unwrap()[0].id;
+        assert!(store.delete(id).unwrap());
+        let r = import_dir(&store, dir.path(), None, false).unwrap();
+        assert_eq!((r.created, r.forgotten), (0, 1));
+        assert!(store.list(&Default::default()).unwrap().is_empty());
+        // The note was edited after the deletion: that is new, it comes in.
+        std::fs::write(
+            &path,
+            "---\nname: rule\ndescription: New rule\n---\n\nbody\n",
+        )
+        .unwrap();
+        let r = import_dir(&store, dir.path(), None, false).unwrap();
+        assert_eq!((r.created, r.forgotten), (1, 0));
+    }
+
+    #[test]
+    fn a_deletion_that_came_by_sync_holds_until_the_note_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rule.md");
+        std::fs::write(
+            &path,
+            "---\nname: rule\ndescription: Old rule\n---\n\nbody\n",
+        )
+        .unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let key = "claude-memory:rule.md";
+        // Deleted on another machine; this one never imported the note.
+        store
+            .record_deleted(
+                &crate::sync::uid_for_source(key),
+                "2026-01-01T00:00:00.000Z",
+                true,
+            )
+            .unwrap();
+        for _ in 0..2 {
+            let r = import_dir(&store, dir.path(), None, false).unwrap();
+            assert_eq!((r.created, r.forgotten), (0, 1));
+        }
+        std::fs::write(
+            &path,
+            "---\nname: rule\ndescription: New rule\n---\n\nbody\n",
+        )
+        .unwrap();
+        let r = import_dir(&store, dir.path(), None, false).unwrap();
+        assert_eq!((r.created, r.forgotten), (1, 0));
+        assert_eq!(
+            store.list(&Default::default()).unwrap()[0]
+                .source_key
+                .as_deref(),
+            Some(key)
+        );
+    }
+
+    #[test]
+    fn an_edit_that_came_by_sync_is_kept_until_the_note_is_newer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rule.md");
+        std::fs::write(
+            &path,
+            "---\nname: rule\ndescription: Rule\n---\n\nbody one\n",
+        )
+        .unwrap();
+        let store = Store::open_in_memory().unwrap();
+        import_dir(&store, dir.path(), None, false).unwrap();
+        // As if sync brought it in, edited on another machine after the
+        // note file was written.
+        let second = std::time::Duration::from_millis(1100);
+        std::thread::sleep(second);
+        store
+            .connection()
+            .execute(
+                "UPDATE memory SET body = 'edited elsewhere', source_hash = ?1, \
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+                [crate::store::SYNCED],
+            )
+            .unwrap();
+        let r = import_dir(&store, dir.path(), None, false).unwrap();
+        assert_eq!((r.updated, r.unchanged), (0, 1));
+        let body = |s: &Store| s.list(&Default::default()).unwrap()[0].body.clone();
+        assert_eq!(body(&store), "edited elsewhere");
+        std::thread::sleep(second);
+        std::fs::write(
+            &path,
+            "---\nname: rule\ndescription: Rule\n---\n\nbody two\n",
+        )
+        .unwrap();
+        assert_eq!(
+            import_dir(&store, dir.path(), None, false).unwrap().updated,
+            1
+        );
+        assert!(body(&store).contains("body two"));
+    }
+
+    #[test]
+    fn importing_an_unchanged_note_keeps_a_later_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rule.md");
+        std::fs::write(
+            &path,
+            "---\nname: rule\ndescription: Version one\n---\n\nbody one\n",
+        )
+        .unwrap();
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(
+            import_dir(&store, dir.path(), None, false).unwrap().created,
+            1
+        );
+        // Edited after the import: here, or by a sync from another machine.
+        store
+            .connection()
+            .execute("UPDATE memory SET body = 'synced version two'", [])
+            .unwrap();
+        let r = import_dir(&store, dir.path(), None, false).unwrap();
+        assert_eq!((r.updated, r.unchanged), (0, 1));
+        let body = |s: &Store| s.list(&Default::default()).unwrap()[0].body.clone();
+        assert_eq!(body(&store), "synced version two");
+        // The note itself changed: that is news, and it is imported.
+        std::fs::write(
+            &path,
+            "---\nname: rule\ndescription: Version three\n---\n\nbody three\n",
+        )
+        .unwrap();
+        let r = import_dir(&store, dir.path(), None, true).unwrap();
+        assert_eq!(r.updated, 1, "the dry run sees it too");
+        assert_eq!(
+            import_dir(&store, dir.path(), None, false).unwrap().updated,
+            1
+        );
+        assert!(body(&store).contains("three"));
+        assert_eq!(
+            import_dir(&store, dir.path(), None, false)
+                .unwrap()
+                .unchanged,
+            1
+        );
+    }
+
+    #[test]
     fn new_notes_get_ids_in_index_order() {
         let dir = tempfile::tempdir().unwrap();
         let note = |name: &str| {
@@ -639,9 +873,14 @@ mod tests {
         for n in ["a.md", "b.md", "c.md", "d.md"] {
             note(n);
         }
-        std::fs::write(dir.path().join("MEMORY.md"), "- [C](c.md)\n- [A](a.md)\n").unwrap();
+        std::fs::write(
+            dir.path().join("MEMORY.md"),
+            "- [C](c.md)\n- [A](a.md)\n- [Gone](gone.md)\n",
+        )
+        .unwrap();
         let store = Store::open_in_memory().unwrap();
-        import_dir(&store, dir.path(), None, false).unwrap();
+        let report = import_dir(&store, dir.path(), None, false).unwrap();
+        assert_eq!(report.missing, vec!["gone.md".to_string()]);
         let mut by_id: Vec<(i64, String)> = store
             .list(&Default::default())
             .unwrap()

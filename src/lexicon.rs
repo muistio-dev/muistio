@@ -1014,6 +1014,47 @@ pub const GROUPS: &[&[&str]] = &[
     ],
     &["release", "julkaisu", "sürüm", "релиз", "发布", "リリース"],
     &[
+        "session",
+        "istunto",
+        "oturum",
+        "sitzung",
+        "сесси",
+        "会话",
+        "セッション",
+    ],
+    &[
+        "decimal",
+        "desimaali",
+        "ondalık",
+        "dezimal",
+        "décimal",
+        "десятичн",
+        "小数",
+    ],
+    &[
+        "=comma",
+        "=commas",
+        "pilkku",
+        "virgül",
+        "=komma",
+        "=virgule",
+        "запят",
+        "逗号",
+    ],
+    &[
+        "duration",
+        "kesto",
+        "=süre",
+        "=süresi",
+        "=süreyi",
+        "=dauer",
+        "durée",
+        "duración",
+        "durata",
+        "длительн",
+        "期間",
+    ],
+    &[
         "production",
         "=prod",
         "tuotanto",
@@ -1962,6 +2003,18 @@ mod tests {
             "請求書",
         ] {
             assert_eq!(groups_of(w), invoice, "{w}");
+        }
+        for (a, b) in [
+            ("oturumu", "session"),
+            ("ondalık", "decimals"),
+            ("virgülle", "comma"),
+            ("süresi", "duration"),
+        ] {
+            assert_eq!(groups_of(a), groups_of(b), "{a}");
+            assert!(!groups_of(a).is_empty(), "{a}");
+        }
+        for w in ["sürekli", "süreç", "command", "commander", "dauerhaft"] {
+            assert!(groups_of(w).is_empty(), "{w}");
         }
         let database = groups_of("database");
         for w in ["Datenbank", "数据库", "データベース", "db"] {

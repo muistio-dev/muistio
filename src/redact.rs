@@ -9,9 +9,10 @@
 //!   missing closing tag fails safe (claude-mem keeps such text literally).
 //! * Credentials with a recognisable shape are replaced by
 //!   `[REDACTED:<kind>]`: provider tokens by prefix (Anthropic, OpenAI,
-//!   GitHub, GitLab, Slack, Stripe, Google, AWS access key ids), JWTs, PEM
-//!   private keys, passwords in URLs (`scheme://user:pass@host`), and values
-//!   assigned to a secret-named key (`password=…`, `api_key: …`).
+//!   GitHub, GitLab, Slack, Stripe, Google, AWS access key ids), `Bearer`
+//!   credentials, JWTs, PEM private keys, passwords in URLs
+//!   (`scheme://user:pass@host`), and values assigned to a secret-named key
+//!   (`password=…`, `api_key: …`).
 //!
 //! It is always on: a memory store is read back into every future session,
 //! so a leaked key would be repeated indefinitely. No regex dependency: the
@@ -137,7 +138,16 @@ fn secret_at(text: &str, i: usize) -> Option<(&'static str, usize)> {
     for &(prefix, min_rest, label) in PREFIXES {
         if let Some(tail) = token.strip_prefix(prefix) {
             let tail_len = tail.chars().take_while(|&c| is_token_char(c)).count();
-            if tail_len >= min_rest && tail[..tail_len].chars().any(|c| c.is_ascii_digit()) {
+            let tail = &tail[..tail_len];
+            // A digit tells a token from a long identifier in prose. An AWS
+            // key id needs none: its exact shape (16 upper-case base32
+            // characters) is already one no word has.
+            let shaped = label == "aws-key-id"
+                && tail_len == 16
+                && tail
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || ('2'..='7').contains(&c));
+            if tail_len >= min_rest && (shaped || tail.chars().any(|c| c.is_ascii_digit())) {
                 return Some((label, prefix.len() + tail_len));
             }
         }
@@ -176,6 +186,56 @@ fn strip_tokens(text: &str, count: &mut usize) -> String {
         out.push(c);
         prev = Some(c);
     }
+    out
+}
+
+/// Replace the credential after `Bearer ` (an `Authorization` header, a
+/// curl line): a token of 16 or more characters with a digit, or with both
+/// cases and a symbol such as `-` or `/`, so "bearer instruments" and a
+/// name from code in prose stay.
+fn strip_bearer(text: &str, count: &mut usize) -> String {
+    const WORD: &str = "bearer ";
+    let is_cred = |c: char| is_token_char(c) || matches!(c, '.' | '~' | '+' | '/' | '=');
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    let mut from = 0;
+    while let Some(k) = lower[from..].find(WORD) {
+        let at = from + k;
+        from = at + WORD.len();
+        let starts_word = text[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|p| !p.is_alphanumeric());
+        let rest = &text[from..];
+        let skip = rest.len() - rest.trim_start_matches(' ').len();
+        let cred = &rest[skip..];
+        let len = cred.find(|c: char| !is_cred(c)).unwrap_or(cred.len());
+        // A full stop after the token ends the sentence; a token never
+        // ends with one.
+        let len = cred[..len].trim_end_matches('.').len();
+        let token = &cred[..len];
+        // A credential has a digit, or mixes cases with a symbol no name
+        // in code has; "Bearer TokenValidationParameters" or
+        // "Bearer JwtBearerDefaults.AuthenticationScheme" is code.
+        let mixed = token.chars().any(|c| c.is_ascii_uppercase())
+            && token.chars().any(|c| c.is_ascii_lowercase());
+        let symbol = token.contains(['-', '~', '+', '/', '=']);
+        if !starts_word
+            || len < 16
+            || token.starts_with("[REDACTED")
+            || !(token.chars().any(|c| c.is_ascii_digit()) || (mixed && symbol))
+        {
+            continue;
+        }
+        let start = from + skip;
+        out.push_str(&text[done..start]);
+        out.push_str("[REDACTED:bearer-token]");
+        *count += 1;
+        done = start + len;
+        from = done;
+    }
+    out.push_str(&text[done..]);
     out
 }
 
@@ -299,12 +359,43 @@ fn looks_like_secret_value(value: &str) -> bool {
         || value.chars().count() >= 16
 }
 
+/// The text with every `[REDACTED:<kind>]` placeholder blanked out, for
+/// indexing and for comparing words. A placeholder says a secret was there,
+/// not what the note is about: indexed, "github token" in a prompt would
+/// find every note that once held one, and two notes sharing nothing but
+/// placeholders would look alike to `doctor`.
+pub fn searchable(text: &str) -> std::borrow::Cow<'_, str> {
+    const OPEN: &str = "[REDACTED:";
+    if !text.contains(OPEN) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(OPEN) {
+        let after = &rest[i + OPEN.len()..];
+        let kind_len = after
+            .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+            .unwrap_or(after.len());
+        if kind_len > 0 && after[kind_len..].starts_with(']') {
+            out.push_str(&rest[..i]);
+            out.push(' ');
+            rest = &after[kind_len + 1..];
+        } else {
+            out.push_str(&rest[..i + OPEN.len()]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
 /// Remove private blocks and replace secrets. Idempotent.
 pub fn scrub(text: &str) -> Scrubbed {
     let (text, private_blocks) = strip_private(text);
     let mut secrets = 0;
     let text = strip_pem(&text, &mut secrets);
     let text = strip_tokens(&text, &mut secrets);
+    let text = strip_bearer(&text, &mut secrets);
     let text = strip_url_passwords(&text, &mut secrets);
     let text = strip_assignments(&text, &mut secrets);
     Scrubbed {
@@ -324,6 +415,64 @@ pub fn needs_scrub(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aws_key_ids_without_digits_and_bearer_tokens_are_redacted() {
+        assert_eq!(
+            clean("key AKIAABCDEFGHIJKLMNOP here"),
+            "key [REDACTED:aws-key-id] here"
+        );
+        // Not the shape of a key id: too long, or lower case.
+        assert_eq!(clean("AKIAABCDEFGHIJKLMNOPQ"), "AKIAABCDEFGHIJKLMNOPQ");
+        assert_eq!(clean("AKIAabcdefghijklmnop"), "AKIAabcdefghijklmnop");
+        assert_eq!(
+            clean("curl -H 'Authorization: Bearer abc.DEF-ghi_jkl~mno/pq=' x"),
+            "curl -H 'Authorization: Bearer [REDACTED:bearer-token]' x"
+        );
+        assert_eq!(
+            clean("authorization: bearer 0123456789abcdef"),
+            "authorization: bearer [REDACTED:bearer-token]"
+        );
+        assert_eq!(
+            clean("Bearer instrumentsandstuffeverywhere are fine"),
+            "Bearer instrumentsandstuffeverywhere are fine"
+        );
+        assert_eq!(clean("Bearer short1"), "Bearer short1");
+        assert_eq!(
+            clean("Unbearer 0123456789abcdef0"),
+            "Unbearer 0123456789abcdef0"
+        );
+        // Code in prose is not a credential, and the sentence keeps its end.
+        for code in [
+            "Configure Bearer TokenValidationParameters; then",
+            "Use Bearer JwtBearerDefaults.AuthenticationScheme.",
+            "Bearer access_token_value_here is the field",
+        ] {
+            assert_eq!(clean(code), code);
+        }
+        assert_eq!(
+            clean("Send Bearer 0123456789abcdefXYZ."),
+            "Send Bearer [REDACTED:bearer-token]."
+        );
+        let once = clean("Bearer 0123456789abcdefXYZ");
+        assert_eq!(clean(&once), once, "idempotent");
+    }
+
+    #[test]
+    fn placeholders_are_not_searchable_words() {
+        assert_eq!(
+            searchable("rotate [REDACTED:github-token] weekly"),
+            "rotate   weekly"
+        );
+        assert_eq!(searchable("[REDACTED:secret]"), " ");
+        assert_eq!(
+            searchable("[REDACTED:] [REDACTED:x y]"),
+            "[REDACTED:] [REDACTED:x y]"
+        );
+        assert!(matches!(searchable("plain"), std::borrow::Cow::Borrowed(_)));
+        let scrubbed = scrub("token ghp_abcdefghijklmnopqrstuvwxyz0123456789").text;
+        assert_eq!(searchable(&scrubbed).trim(), "token");
+    }
 
     fn clean(t: &str) -> String {
         scrub(t).text

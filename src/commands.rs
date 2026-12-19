@@ -169,13 +169,15 @@ fn install_command(
                 if dry_run {
                     writeln!(out, "{verb} {}:\n{text}", change.path.display())?;
                 } else {
-                    install::write_change(change)?;
-                    writeln!(
-                        out,
-                        "{verb} {} (previous version: {})",
-                        change.path.display(),
-                        install::backup_path(&change.path).display()
-                    )?;
+                    match install::write_change(change)? {
+                        Some(backup) => writeln!(
+                            out,
+                            "{verb} {} (previous version: {})",
+                            change.path.display(),
+                            backup.display()
+                        )?,
+                        None => writeln!(out, "created {}", change.path.display())?,
+                    }
                 }
             }
         }
@@ -437,8 +439,12 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<ExitCode> {
                 aliases,
             };
             let store = Store::open(&db_path)?;
+            let namesakes = gate::namesakes(&store, &new)?;
             let id = gate::write(&store, &new, Approval::Explicit)?.id();
             writeln!(out, "remembered #{id}")?;
+            if let Some(note) = namesake_note(id, &namesakes) {
+                writeln!(out, "{note}")?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         Command::Alias {
@@ -607,10 +613,11 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<ExitCode> {
             let verb = if dry_run { "would import" } else { "imported" };
             writeln!(
                 out,
-                "{verb} {} ({}), already present {}, skipped {}",
+                "{verb} {} ({}), already present {}, deleted with forget --hard {}, skipped {}",
                 r.created,
                 types.join(", "),
                 r.unchanged,
+                r.forgotten,
                 r.skipped
             )?;
             Ok(ExitCode::SUCCESS)
@@ -684,10 +691,11 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<ExitCode> {
             let r = crate::sync::sync(&store, &dir)?;
             writeln!(
                 out,
-                "created {}, updated {}, retired {}, files written {}{}",
+                "created {}, updated {}, retired {}, deleted {}, files written {}{}",
                 r.created,
                 r.updated,
                 r.retired,
+                r.deleted,
                 r.written,
                 if r.git.is_empty() {
                     String::new()
@@ -697,6 +705,16 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<ExitCode> {
             )?;
             for (name, why) in &r.skipped {
                 writeln!(out, "skipped {name}: {why}")?;
+            }
+            if !r.future.is_empty() {
+                writeln!(
+                    out,
+                    "warning: {} file(s) are dated in the future ({}): the clock of the \
+                     machine that wrote them runs ahead, and its edits win until this \
+                     clock catches up",
+                    r.future.len(),
+                    r.future.join(", ")
+                )?;
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -868,6 +886,12 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<ExitCode> {
                 "index    : MEMORY.md links {} notes; {} note files are not linked",
                 r.index_links, r.not_in_index
             )?;
+            for file in &r.missing {
+                writeln!(
+                    out,
+                    "missing  : MEMORY.md links {file}, which is not in the directory"
+                )?;
+            }
             writeln!(
                 out,
                 "result   : {verb}create {}, {verb}update {}, unchanged {}, skipped {}",
@@ -876,6 +900,14 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<ExitCode> {
                 r.unchanged,
                 r.skipped.len()
             )?;
+            if r.forgotten > 0 {
+                writeln!(
+                    out,
+                    "forgotten: {} notes were deleted with `forget --hard` and left out \
+                     (edit a note to import it again)",
+                    r.forgotten
+                )?;
+            }
             for (ty, kinds) in &r.mapping {
                 let parts: Vec<String> = kinds.iter().map(|(k, n)| format!("{k} {n}")).collect();
                 writeln!(out, "type {:<10}-> {}", ty, parts.join(", "))?;
@@ -967,4 +999,27 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<ExitCode> {
             })
         }
     }
+}
+
+/// What `remember` says when other memories already have the new one's
+/// title, or `None` when none do.
+pub fn namesake_note(id: i64, namesakes: &[i64]) -> Option<String> {
+    if namesakes.is_empty() {
+        return None;
+    }
+    let others: Vec<String> = namesakes.iter().map(|n| format!("#{n}")).collect();
+    Some(format!(
+        "note: {} already has this title; if #{id} says the same, combine them: \
+         `muistio merge {} {id}`",
+        others.join(", "),
+        namesakes[0]
+    ))
+}
+
+/// Whether `err` is a write to a pipe whose reader has closed it.
+pub fn is_broken_pipe(err: &anyhow::Error) -> bool {
+    err.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
+    })
 }

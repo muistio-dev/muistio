@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 
@@ -284,21 +284,60 @@ const MIGRATIONS: &[&str] = &[
         done_at REAL NOT NULL
     );
     "#,
+    // v14: `muistio_index_text` blanks out `[REDACTED:<kind>]` placeholders
+    // (see `redact::searchable`), so the index is filled again the same way.
+    r#"
+    INSERT INTO memory_fts(memory_fts) VALUES ('delete-all');
+    INSERT INTO memory_fts(rowid, title, body, aliases)
+        SELECT id, muistio_index_text(title), muistio_index_text(body), muistio_index_text(aliases)
+        FROM memory;
+    "#, // v15: what `sync` needs to keep machines in step. `deleted_uid`: the
+    // uids of memories deleted for good (`forget --hard`, or a deletion that
+    // arrived by sync), filled by a trigger so no delete path can miss it;
+    // sync writes a tombstone for each, and never brings one back.
+    // `source_hash`: the note file a memory was last imported from, so an
+    // import of an unchanged note leaves a newer edit (made here or synced
+    // in) alone; kept with a deletion, so an import of the note it was
+    // deleted with does not bring it back.
+    r#"
+    ALTER TABLE memory ADD COLUMN source_hash TEXT;
+    CREATE TABLE deleted_uid (
+        uid         TEXT PRIMARY KEY,
+        deleted_at  TEXT NOT NULL,
+        source_hash TEXT
+    );
+    CREATE TRIGGER memory_deleted_uid AFTER DELETE ON memory WHEN old.uid IS NOT NULL BEGIN
+        INSERT OR REPLACE INTO deleted_uid (uid, deleted_at, source_hash)
+            VALUES (old.uid, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), old.source_hash);
+    END;
+    -- A uid in use is alive: a deletion that arrived earlier no longer
+    -- holds once a newer copy of the memory is written here.
+    CREATE TRIGGER memory_uid_alive_insert AFTER INSERT ON memory WHEN new.uid IS NOT NULL BEGIN
+        DELETE FROM deleted_uid WHERE uid = new.uid;
+    END;
+    CREATE TRIGGER memory_uid_alive_update AFTER UPDATE OF uid ON memory WHEN new.uid IS NOT NULL BEGIN
+        DELETE FROM deleted_uid WHERE uid = new.uid;
+    END;
+    "#,
 ];
 
 /// Sessions whose last injection is older than this many days are folded
 /// into `injection_summary` and leave the injection log.
 pub const LOG_KEEP_DAYS: f64 = 90.0;
 
+/// The `source_hash` of a memory with a source key that came by sync and
+/// was not imported here since.
+pub const SYNCED: &str = "synced";
+
 /// The base session of a context key (`session` or `session/agent`).
 const BASE_SESSION: &str = "CASE WHEN instr(session_id, '/') > 0 \
      THEN substr(session_id, 1, instr(session_id, '/') - 1) ELSE session_id END";
 
-/// Migrations (1-based versions) that rewrite most of the store: v10 fills
-/// the index again, v11 rewrites every row, v12 rebuilds an index. Upgrading
+/// Migrations (1-based versions) that rewrite most of the store: v10 and
+/// v14 fill the index again, v11 rewrites every row, v12 rebuilds an index. Upgrading
 /// an existing store through one of them leaves its old pages free, often
 /// a quarter of the file or more, so the upgrade ends with a VACUUM.
-const REWRITING: &[usize] = &[10, 11, 12];
+const REWRITING: &[usize] = &[10, 11, 12, 14];
 
 pub struct Store {
     conn: Connection,
@@ -482,7 +521,7 @@ impl Store {
         }
         let conn =
             Connection::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-        Self::from_connection(conn)
+        Self::from_connection(conn).map_err(|e| damaged_hint(e, path))
     }
 
     /// Open for a hook: like [`Store::open`], but closing does not
@@ -541,6 +580,7 @@ impl Store {
                 | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
             |ctx| {
                 let text: String = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                let text = crate::redact::searchable(&text);
                 Ok(crate::cjk::index_text(&text).into_owned())
             },
         )?;
@@ -586,6 +626,33 @@ impl Store {
 
     pub fn connection(&self) -> &Connection {
         &self.conn
+    }
+
+    /// A write transaction, started with `BEGIN IMMEDIATE`: it takes the
+    /// write lock up front, waiting out the busy timeout. A deferred
+    /// transaction that reads first and then writes asks for the lock
+    /// midway, and SQLite answers that upgrade with SQLITE_BUSY at once,
+    /// without waiting (it could deadlock otherwise), so concurrent
+    /// `remember`s failed in a few hundred milliseconds. Every write
+    /// transaction goes through here; a test keeps it that way.
+    ///
+    /// A long-lived process (the MCP server) keeps its connection open
+    /// while a newer muistio upgrades the database; it would then write
+    /// rows the way an older schema wanted. So every write checks the
+    /// schema first and stops with a message instead.
+    pub fn write_tx(&self) -> Result<rusqlite::Transaction<'_>> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let v: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!(
+            v as usize <= MIGRATIONS.len(),
+            "a newer muistio upgraded the database to schema v{v} (this one knows v{}); \
+             restart this Claude Code session",
+            MIGRATIONS.len()
+        );
+        Ok(tx)
     }
 
     /// One memory with its anchors, retired ones included.
@@ -737,12 +804,126 @@ impl Store {
         Ok(out)
     }
 
-    /// Hard delete: removes the memory, its anchors, links and injection log.
-    pub fn delete(&self, id: i64) -> Result<bool> {
+    /// Uids of memories deleted for good, with when (see migration v15).
+    pub fn deleted_uids(&self) -> Result<HashMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT uid, deleted_at FROM deleted_uid")?;
+        let uids = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(uids)
+    }
+
+    /// Record that the memory with `uid` was deleted at `at`. With `latest`,
+    /// an earlier record keeps a later time it already has.
+    pub fn record_deleted(&self, uid: &str, at: &str, latest: bool) -> Result<()> {
+        let keep = if latest {
+            "max(deleted_at, excluded.deleted_at)"
+        } else {
+            "excluded.deleted_at"
+        };
+        self.conn.execute(
+            &format!(
+                "INSERT INTO deleted_uid (uid, deleted_at) VALUES (?1, ?2) \
+                 ON CONFLICT(uid) DO UPDATE SET deleted_at = {keep}"
+            ),
+            params![uid, at],
+        )?;
+        Ok(())
+    }
+
+    /// The hash of the note file the memory with this source key was last
+    /// imported from.
+    pub fn source_hash(&self, source_key: &str) -> Result<Option<String>> {
         Ok(self
             .conn
-            .execute("DELETE FROM memory WHERE id = ?1", [id])?
-            == 1)
+            .query_row(
+                "SELECT source_hash FROM memory WHERE source_key = ?1",
+                [source_key],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Mark a memory with a source key that sync created or changed, and
+    /// that no import here has a note hash for.
+    pub fn mark_synced(&self, id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE memory SET source_hash = ?2 \
+             WHERE id = ?1 AND source_key IS NOT NULL AND source_hash IS NULL",
+            params![id, SYNCED],
+        )?;
+        Ok(())
+    }
+
+    /// When the memory imported under this source key last changed.
+    pub fn stamp_by_source(&self, source_key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT coalesce(updated_at, created_at) FROM memory WHERE source_key = ?1",
+                [source_key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Set the note hash of a deletion that had none (it came by sync).
+    pub fn set_deleted_hash(&self, source_key: &str, hash: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE deleted_uid SET source_hash = ?2 WHERE uid = ?1 AND source_hash IS NULL",
+            params![crate::sync::uid_for_source(source_key), hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_source_hash(&self, source_key: &str, hash: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE memory SET source_hash = ?2 WHERE source_key = ?1",
+            params![source_key, hash],
+        )?;
+        Ok(())
+    }
+
+    /// Hard delete: removes the memory, its anchors, links and injection log.
+    /// A synced memory's uid is kept in `deleted_uid`, so sync deletes it on
+    /// the other machines too instead of bringing it back; so is an imported
+    /// one's (its uid comes from its source key), so a later import of the
+    /// same note does not bring it back either.
+    pub fn delete(&self, id: i64) -> Result<bool> {
+        let tx = self.write_tx()?;
+        let key: Option<Option<String>> = tx
+            .query_row(
+                "SELECT source_key FROM memory WHERE id = ?1 AND uid IS NULL",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(Some(key)) = key {
+            tx.execute(
+                "UPDATE memory SET uid = ?2 WHERE id = ?1",
+                params![id, crate::sync::uid_for_source(&key)],
+            )?;
+        }
+        let gone = tx.execute("DELETE FROM memory WHERE id = ?1", [id])? == 1;
+        tx.commit()?;
+        Ok(gone)
+    }
+
+    /// Whether the memory imported under this source key was deleted for
+    /// good, and if so the hash of the note it was last imported from
+    /// (`None` inside when not known).
+    pub fn deleted_source(&self, source_key: &str) -> Result<Option<Option<String>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT source_hash FROM deleted_uid WHERE uid = ?1",
+                [crate::sync::uid_for_source(source_key)],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// Set active/suspect with a reason. Retired memories are left alone.
@@ -806,7 +987,7 @@ impl Store {
         if items.is_empty() {
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO injection_log (memory_id, session_id, hook, tokens) VALUES (?1, ?2, ?3, ?4)",
@@ -841,7 +1022,7 @@ impl Store {
     /// position, or None for "not linked in the index"). Other memories are
     /// not touched. Writes only rows that change; returns how many did.
     pub fn set_index_positions(&self, positions: &HashMap<String, Option<i64>>) -> Result<usize> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         let mut changed = 0;
         {
             let mut read = tx.prepare("SELECT id, index_pos FROM memory WHERE source_key = ?1")?;
@@ -922,7 +1103,7 @@ impl Store {
             return Ok(0);
         }
         let cutoff = now - keep_days;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         // Cheap test first: the oldest row by id.
         let oldest: Option<f64> = tx
             .query_row(
@@ -1156,15 +1337,37 @@ pub(crate) fn union_aliases(kept: &[String], added: &[String], max: usize) -> Ve
 
 /// Update a memory written with a `source_key`. Aliases are added to the
 /// stored ones, never replace them.
-pub(crate) fn update_memory(conn: &Connection, id: i64, new: &NewMemory) -> Result<()> {
-    let stored: String = conn.query_row("SELECT aliases FROM memory WHERE id = ?1", [id], |r| {
-        r.get(0)
-    })?;
-    let aliases = union_aliases(
-        &split_aliases(&stored),
-        &new.aliases,
-        crate::gate::MAX_ALIASES,
-    );
+/// What [`update_memory`] does with the aliases already stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Aliases {
+    /// Keep them and add the new ones: a re-import keeps aliases the owner
+    /// added by hand.
+    Keep,
+    /// Replace them: a synced record is the whole memory, so an alias
+    /// removed on the other machine goes here too.
+    Replace,
+}
+
+pub(crate) fn update_memory(
+    conn: &Connection,
+    id: i64,
+    new: &NewMemory,
+    mode: Aliases,
+) -> Result<()> {
+    let aliases = match mode {
+        Aliases::Keep => {
+            let stored: String =
+                conn.query_row("SELECT aliases FROM memory WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })?;
+            union_aliases(
+                &split_aliases(&stored),
+                &new.aliases,
+                crate::gate::MAX_ALIASES,
+            )
+        }
+        Aliases::Replace => union_aliases(&[], &new.aliases, crate::gate::MAX_ALIASES),
+    };
     conn.execute(
         &format!(
             "UPDATE memory SET kind = ?2, title = ?3, body = ?4, project = ?5, aliases = ?6, \
@@ -1277,11 +1480,49 @@ fn backup_before_upgrade(
     Ok(())
 }
 
-/// Remove all but the newest [`UPGRADE_BACKUPS_KEPT`] upgrade backups of `db`
-/// (by schema version). Failures are logged, never fatal.
-fn prune_upgrade_backups(db: &Path) {
+/// A damaged database file says where its upgrade backups are; any other
+/// error is returned as it is.
+fn damaged_hint(e: anyhow::Error, path: &Path) -> anyhow::Error {
+    let damaged = e.chain().any(|c| {
+        c.downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code)
+            .is_some_and(|code| {
+                matches!(
+                    code,
+                    rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+                )
+            })
+    });
+    if !damaged {
+        return e;
+    }
+    let backups = upgrade_backups(path);
+    let hint = if backups.is_empty() {
+        format!(
+            "{} is damaged, and there is no upgrade backup next to it. Restore it from a \
+             copy, or from `muistio export` JSON with `muistio restore`",
+            path.display()
+        )
+    } else {
+        format!(
+            "{} is damaged. Backups taken before upgrades, newest first: {}. To go back, \
+             move the damaged file aside and copy a backup in its place",
+            path.display(),
+            backups
+                .iter()
+                .map(|b| b.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    e.context(hint)
+}
+
+/// The upgrade backups of `db` (`<file>.v<version>.bak`), newest schema
+/// first.
+pub fn upgrade_backups(db: &Path) -> Vec<std::path::PathBuf> {
     let (Some(dir), Some(name)) = (db.parent(), db.file_name().and_then(|n| n.to_str())) else {
-        return;
+        return Vec::new();
     };
     let dir = if dir.as_os_str().is_empty() {
         Path::new(".")
@@ -1290,7 +1531,7 @@ fn prune_upgrade_backups(db: &Path) {
     };
     let prefix = format!("{name}.v");
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return Vec::new();
     };
     let mut found: Vec<(usize, std::path::PathBuf)> = entries
         .filter_map(|e| e.ok())
@@ -1301,7 +1542,13 @@ fn prune_upgrade_backups(db: &Path) {
         })
         .collect();
     found.sort_by_key(|f| std::cmp::Reverse(f.0));
-    for (_, old) in found.into_iter().skip(UPGRADE_BACKUPS_KEPT) {
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Remove all but the newest [`UPGRADE_BACKUPS_KEPT`] upgrade backups of `db`
+/// (by schema version). Failures are logged, never fatal.
+fn prune_upgrade_backups(db: &Path) {
+    for old in upgrade_backups(db).into_iter().skip(UPGRADE_BACKUPS_KEPT) {
         if let Err(e) = std::fs::remove_file(&old) {
             crate::paths::log_line(&format!("upgrade: cannot remove {}: {e}", old.display()));
         }
@@ -1727,6 +1974,99 @@ mod tests {
     }
 
     #[test]
+    fn every_write_transaction_takes_the_lock_up_front() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for entry in std::fs::read_dir(&src).unwrap() {
+            let path = entry.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap();
+            // Spelled in pieces so this test does not find itself.
+            let banned = [
+                concat!("unchecked_", "transaction("),
+                concat!(".trans", "action()"),
+                concat!("\"BEG", "IN\""),
+                concat!("BEGIN ", "DEFERRED"),
+            ];
+            for banned in banned {
+                assert!(
+                    !text.contains(banned),
+                    "{} opens a deferred transaction ({banned}); use Store::write_tx",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_writers_wait_for_the_lock_instead_of_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("m.db");
+        drop(Store::open(&db).unwrap());
+        let start = std::sync::Arc::new(std::sync::Barrier::new(12));
+        let workers: Vec<_> = (0..12)
+            .map(|w| {
+                let db = db.clone();
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    let store = Store::open(&db).unwrap();
+                    start.wait();
+                    for i in 0..15 {
+                        let new = NewMemory {
+                            kind: Kind::Fact,
+                            title: format!("writer {w} note {i}"),
+                            body: "body".into(),
+                            project: None,
+                            anchors: Vec::new(),
+                            source_key: Some(format!("k{w}-{i}")),
+                            aliases: Vec::new(),
+                        };
+                        crate::gate::write(&store, &new, crate::gate::Approval::Explicit)
+                            .map_err(|e| format!("{e:#}"))?;
+                    }
+                    Ok::<(), String>(())
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap().unwrap();
+        }
+        let n: i64 = Store::open(&db)
+            .unwrap()
+            .connection()
+            .query_row("SELECT count(*) FROM memory", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 12 * 15);
+    }
+
+    #[test]
+    fn a_process_left_on_an_older_schema_stops_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("m.db");
+        let old = Store::open(&db).unwrap();
+        // A newer muistio upgrades the database under the open connection.
+        Connection::open(&db)
+            .unwrap()
+            .pragma_update(None, "user_version", (MIGRATIONS.len() + 1) as i64)
+            .unwrap();
+        let err = old.write_tx().expect_err("refused");
+        assert!(format!("{err:#}").contains("restart"), "{err:#}");
+    }
+
+    #[test]
+    fn a_damaged_database_points_to_its_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("m.db");
+        std::fs::write(&db, vec![0x5a_u8; 8192]).unwrap();
+        let err = format!("{:#}", Store::open(&db).err().unwrap());
+        assert!(
+            err.contains("is damaged") && err.contains("muistio restore"),
+            "{err}"
+        );
+        std::fs::write(dir.path().join("m.db.v13.bak"), "x").unwrap();
+        let err = format!("{:#}", Store::open(&db).err().unwrap());
+        assert!(err.contains("m.db.v13.bak"), "{err}");
+    }
+
+    #[test]
     fn origin_rejects_unknown_values() {
         let store = Store::open_in_memory().unwrap();
         let bad = store.connection().execute(
@@ -1758,6 +2098,71 @@ mod tests {
             )
             .unwrap();
         assert_eq!(hits, 1);
+    }
+
+    #[test]
+    fn redaction_placeholders_are_not_indexed_and_v14_drops_old_ones() {
+        let count = |c: &Connection, q: &str| -> i64 {
+            c.query_row(
+                "SELECT count(*) FROM memory_fts WHERE memory_fts MATCH ?1",
+                [q],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        // A v13 store, written by a build that indexed placeholders as words.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.create_scalar_function(
+            "muistio_index_text",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            |ctx| {
+                let text: String = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                Ok(crate::cjk::index_text(&text).into_owned())
+            },
+        )
+        .unwrap();
+        conn.create_scalar_function(
+            "muistio_size",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            |ctx| {
+                let text: String = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                Ok(crate::cjk::ranking_len(&text))
+            },
+        )
+        .unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(13).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO memory (kind, origin, title, body) VALUES \
+             ('rule', 'manual', 'Rotate keys', 'token [REDACTED:github-token] monthly')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(count(&conn, "github"), 1, "the old build indexed it");
+        let store = Store::from_connection(conn).unwrap();
+        assert_eq!(store.schema_version().unwrap(), MIGRATIONS.len());
+        let c = store.connection();
+        assert_eq!(count(c, "github"), 0);
+        assert_eq!(count(c, "redacted"), 0);
+        assert_eq!(count(c, "monthly"), 1, "the rest is still indexed");
+        // New writes and edits are indexed without them too.
+        c.execute(
+            "INSERT INTO memory (kind, origin, title, body) VALUES \
+             ('fact', 'manual', 'Deploy [REDACTED:anthropic-key]', 'weekly')",
+            [],
+        )
+        .unwrap();
+        c.execute("UPDATE memory SET body = body || ' [REDACTED:secret]'", [])
+            .unwrap();
+        assert_eq!(count(c, "anthropic OR secret OR redacted"), 0);
+        assert_eq!(count(c, "deploy"), 1);
+        c.execute_batch("INSERT INTO memory_fts(memory_fts) VALUES ('integrity-check')")
+            .unwrap();
     }
 
     #[test]

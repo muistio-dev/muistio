@@ -10,6 +10,8 @@ fn main() -> ExitCode {
     // another thread. `Stdout` locks per write.
     match muistio::commands::run(cli, &mut std::io::stdout()) {
         Ok(code) => code,
+        // The reader went away (`muistio search x | head`): not an error.
+        Err(err) if muistio::commands::is_broken_pipe(&err) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("muistio: {err:#}");
             ExitCode::FAILURE

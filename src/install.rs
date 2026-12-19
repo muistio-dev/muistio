@@ -383,10 +383,11 @@ fn plan_edit(path: &Path, edit: impl FnOnce(&mut Value) -> Result<()>) -> Result
 /// `<file>.muistio-backup`; that copy is never overwritten, so it keeps the
 /// file as it was before Muistio. The new text goes to a temporary file
 /// with the old file's permissions, is flushed to disk, and is renamed
-/// into place; on any failure the temporary file is removed.
-pub fn write_change(change: &FileChange) -> Result<()> {
+/// into place; on any failure the temporary file is removed. Returns the
+/// backup, or `None` when there is none (the file is new).
+pub fn write_change(change: &FileChange) -> Result<Option<PathBuf>> {
     let Some(text) = &change.new_text else {
-        return Ok(());
+        return Ok(None);
     };
     let path = match std::fs::symlink_metadata(&change.path) {
         Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(&change.path)
@@ -420,7 +421,7 @@ pub fn write_change(change: &FileChange) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("cannot replace {}", path.display()));
     }
-    Ok(())
+    Ok(backup.exists().then_some(backup))
 }
 
 /// Where [`write_change`] keeps `path` as it was before Muistio changed it.
@@ -805,7 +806,10 @@ mod tests {
         )
         .unwrap();
         for c in plan_install(Agent::Claude, home.path(), EXE, true).unwrap() {
-            write_change(&c).unwrap();
+            let backup = write_change(&c).unwrap();
+            if c.path == path {
+                assert_eq!(backup, Some(backup_path(&path)), "an existing file");
+            }
         }
         for c in plan_uninstall(Agent::Claude, home.path(), true).unwrap() {
             write_change(&c).unwrap();
@@ -821,7 +825,8 @@ mod tests {
     fn install_creates_missing_files_and_cursor_mcp() {
         let home = tempfile::tempdir().unwrap();
         for c in plan_install(Agent::Cursor, home.path(), EXE, true).unwrap() {
-            write_change(&c).unwrap();
+            assert_eq!(write_change(&c).unwrap(), None, "a new file has no backup");
+            assert!(!backup_path(&c.path).exists());
         }
         let hooks: Value = serde_json::from_str(
             &std::fs::read_to_string(hooks_file(Agent::Cursor, home.path())).unwrap(),

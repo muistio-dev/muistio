@@ -136,12 +136,31 @@ pub fn clip(s: &str, max: usize) -> String {
     }
 }
 
+/// `reason` with every absolute file path cut to its last two parts
+/// (`…/src/rates.rs`): the model needs which file, not the whole path,
+/// which costs tokens in every injection (`muistio show` has it in full).
+fn short_paths(reason: &str) -> String {
+    reason
+        .split(' ')
+        .map(|w| {
+            let parts: Vec<&str> = w.split('/').collect();
+            let absolute = w.starts_with('/') || w.get(1..3) == Some(":/");
+            if absolute && parts.len() > 3 {
+                format!("…/{}", parts[parts.len() - 2..].join("/"))
+            } else {
+                w.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// One memory as an injected line.
 pub fn render(m: &Memory, excerpt_chars: usize) -> String {
     let mut tag = format!("{} #{}", m.kind, m.id);
     if m.status == Status::Suspect {
         let reason = m.status_reason.as_deref().unwrap_or("source changed");
-        tag.push_str(&format!(", SUSPECT: {}", clip(reason, 140)));
+        tag.push_str(&format!(", SUSPECT: {}", clip(&short_paths(reason), 140)));
     }
     let title = clip(&m.title, 200);
     if excerpt_chars == 0 {
@@ -181,6 +200,16 @@ fn relevant_enough(r: &Ranked, policy: &Policy) -> bool {
     r.relevance >= policy.threshold || r.matched_in_title >= 2
 }
 
+/// A write an injection makes along the way (usage, the injection log, the
+/// cheap anchor check) that must not cost the session its memories: on a
+/// read-only or locked store the error is logged and the memories are
+/// still shown.
+fn bookkeeping<T>(what: &str, result: Result<T>) {
+    if let Err(e) = result {
+        crate::paths::log_line(&format!("{what}: {e:#}"));
+    }
+}
+
 /// Build (and log) the injection for a trigger, or `None` if nothing is
 /// relevant enough or the budget is 0.
 pub fn build(
@@ -209,8 +238,13 @@ pub fn build(
             r
         }
     };
-    if !matches!(trigger, Trigger::SessionStart) {
-        let seen = store.injected_in_session(session_id)?;
+    let seen = store.injected_in_session(session_id)?;
+    if matches!(trigger, Trigger::SessionStart) {
+        // A resumed session still has the earlier start set in its
+        // transcript; after compact or clear the hook resets the context
+        // first, so `seen` is empty and the whole set comes back.
+        ranked.retain(|r| !seen.contains(&r.id));
+    } else {
         // Injected earlier and relevant again now: that injection was used.
         let reused: Vec<i64> = ranked
             .iter()
@@ -219,7 +253,7 @@ pub fn build(
             })
             .map(|r| r.id)
             .collect();
-        store.mark_used(session_id, &reused)?;
+        bookkeeping("mark used", store.mark_used(session_id, &reused));
         ranked.retain(|r| !seen.contains(&r.id));
     }
     ranked.retain(|r| relevant_enough(r, policy) && enough_concepts(r, policy));
@@ -228,7 +262,7 @@ pub fn build(
     }
 
     let ids: Vec<i64> = ranked.iter().map(|r| r.id).collect();
-    verify_memories(store, &ids, Depth::Cheap)?;
+    bookkeeping("check anchors", verify_memories(store, &ids, Depth::Cheap));
     let fresh: HashMap<i64, Memory> = store
         .get_many(&ids)?
         .into_iter()
@@ -264,7 +298,10 @@ pub fn build(
     for (id, _) in &selection.items {
         text.push_str(&by_id[id].text);
     }
-    store.log_injection(session_id, trigger.hook_name(), &selection.items)?;
+    bookkeeping(
+        "log injection",
+        store.log_injection(session_id, trigger.hook_name(), &selection.items),
+    );
     Ok(Some(Injection {
         text,
         items: selection.items,
@@ -275,6 +312,26 @@ pub fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suspect_reasons_name_the_file_not_the_whole_path() {
+        assert_eq!(
+            short_paths("line 3 of c:/users/me/work/app/src/rates.rs changed"),
+            "line 3 of …/src/rates.rs changed"
+        );
+        assert_eq!(
+            short_paths("/home/me/app/rates.rs now has 2 lines; lines 4-5 are gone"),
+            "…/app/rates.rs now has 2 lines; lines 4-5 are gone"
+        );
+        assert_eq!(
+            short_paths("lines 1-2 of x changed"),
+            "lines 1-2 of x changed"
+        );
+        assert_eq!(
+            short_paths("see https://a.b/c/d/e"),
+            "see https://a.b/c/d/e"
+        );
+    }
 
     #[test]
     fn relevant_again_marks_used_and_used_memories_lead_the_next_session() {
@@ -392,6 +449,55 @@ mod tests {
             excerpt_chars: 400,
             min_concepts: 2,
         }
+    }
+
+    #[test]
+    fn a_new_users_few_notes_are_injected_for_a_one_word_prompt() {
+        let store = Store::open_in_memory().unwrap();
+        let invoice = add(
+            &store,
+            Kind::Rule,
+            "Invoice numbers are never reused",
+            "a cancelled invoice keeps its number",
+            None,
+        );
+        add(
+            &store,
+            Kind::Fact,
+            "Staging deploys on push",
+            "main only",
+            None,
+        );
+        for prompt in ["invoice", "fatura", "laskun"] {
+            let t = Trigger::Prompt(prompt);
+            let got = build(
+                &store,
+                t,
+                "/p",
+                prompt,
+                julian_now(),
+                &Policy::default_for(t),
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("{prompt}: nothing injected"));
+            assert_eq!(
+                got.items.iter().map(|i| i.0).collect::<Vec<_>>(),
+                vec![invoice]
+            );
+        }
+        let t = Trigger::Prompt("thanks, looks good");
+        assert_eq!(
+            build(
+                &store,
+                t,
+                "/p",
+                "chat",
+                julian_now(),
+                &Policy::default_for(t)
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]

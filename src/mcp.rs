@@ -219,8 +219,12 @@ impl MuistioServer {
             aliases: args.aliases.unwrap_or_default(),
         };
         self.with_store(|store| {
+            let namesakes = gate::namesakes(store, &new)?;
             let id = gate::write(store, &new, Approval::Explicit)?.id();
-            Ok(format!("Remembered as {kind} #{id}."))
+            Ok(match crate::commands::namesake_note(id, &namesakes) {
+                Some(note) => format!("Remembered as {kind} #{id}. {note}"),
+                None => format!("Remembered as {kind} #{id}."),
+            })
         })
     }
 

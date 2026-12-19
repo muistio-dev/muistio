@@ -45,6 +45,16 @@ pub fn export(store: &Store, include_retired: bool) -> Result<Value> {
         ..ListFilter::default()
     })?;
     memories.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    // The sync uid and times go along, so a store restored from the export
+    // and synced again is the same memories, not copies of them, and older
+    // than what changed since on other machines.
+    let uids: std::collections::HashMap<i64, String> = {
+        let mut stmt = store
+            .connection()
+            .prepare("SELECT id, uid FROM memory WHERE uid IS NOT NULL")?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
     let out: Vec<Value> = memories
         .iter()
         .map(|m| {
@@ -74,6 +84,8 @@ pub fn export(store: &Store, include_retired: bool) -> Result<Value> {
                 "source_key": m.source_key,
                 "aliases": m.aliases.iter().map(|a| scrub(a).text).collect::<Vec<_>>(),
                 "created_at": m.created_at,
+                "updated_at": m.updated_at,
+                "uid": uids.get(&m.id),
                 "anchors": anchors,
             })
         })
@@ -165,21 +177,23 @@ pub(crate) fn parse_memory(v: &Value) -> Result<(NewMemory, Status, Option<Strin
     ))
 }
 
-/// Whether a memory equal for restore purposes exists: same `source_key`,
-/// or (without one) the same kind, title and project, in any status.
-pub(crate) fn exists(store: &Store, new: &NewMemory) -> Result<bool> {
+/// Whether a memory equal for restore purposes exists among those with an
+/// id up to `max_id`: same `source_key`, or (without one) the same kind,
+/// title and project, in any status.
+fn exists_up_to(store: &Store, new: &NewMemory, max_id: i64) -> Result<bool> {
     let conn = store.connection();
     let n: i64 = match &new.source_key {
         Some(key) => conn.query_row(
-            "SELECT count(*) FROM memory WHERE source_key = ?1",
-            [key],
+            "SELECT count(*) FROM memory WHERE source_key = ?1 AND id <= ?2",
+            rusqlite::params![key, max_id],
             |r| r.get(0),
         )?,
         None => {
             let clean = gate::sanitize(new);
             conn.query_row(
-                "SELECT count(*) FROM memory WHERE kind = ?1 AND title = ?2 AND project IS ?3",
-                rusqlite::params![clean.kind, clean.title, clean.project],
+                "SELECT count(*) FROM memory \
+                 WHERE kind = ?1 AND title = ?2 AND project IS ?3 AND id <= ?4",
+                rusqlite::params![clean.kind, clean.title, clean.project, max_id],
                 |r| r.get(0),
             )?
         }
@@ -202,6 +216,15 @@ pub fn restore(store: &Store, doc: &Value, dry_run: bool) -> Result<RestoreRepor
         .get("memories")
         .and_then(Value::as_array)
         .context("export has no memories list")?;
+    // Entries of one export are distinct memories, even two with the same
+    // kind, title and project (`merge` leaves the retired one's title as it
+    // was). Only memories that were here before this restore make an entry
+    // "already present", so a dry run counts what the real run does and
+    // neither drops the second of such a pair.
+    let before: i64 =
+        store
+            .connection()
+            .query_row("SELECT coalesce(max(id), 0) FROM memory", [], |r| r.get(0))?;
     let mut report = RestoreReport::default();
     for (i, v) in list.iter().enumerate() {
         let (new, status, reason) = match parse_memory(v) {
@@ -211,7 +234,16 @@ pub fn restore(store: &Store, doc: &Value, dry_run: bool) -> Result<RestoreRepor
                 continue;
             }
         };
-        if exists(store, &new)? {
+        let uid = v.get("uid").and_then(Value::as_str);
+        let uid_here = match uid {
+            Some(u) => store.connection().query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory WHERE uid = ?1)",
+                [u],
+                |r| r.get::<_, bool>(0),
+            )?,
+            None => false,
+        };
+        if uid_here || exists_up_to(store, &new, before)? {
             report.unchanged += 1;
             continue;
         }
@@ -237,6 +269,28 @@ pub fn restore(store: &Store, doc: &Value, dry_run: bool) -> Result<RestoreRepor
             }
             other => store.set_status(id, other, reason.as_deref())?,
         }
+        // Its times, and its uid unless deleted here for good since.
+        let deleted = match uid {
+            Some(u) => store.connection().query_row(
+                "SELECT EXISTS(SELECT 1 FROM deleted_uid WHERE uid = ?1)",
+                [u],
+                |r| r.get::<_, bool>(0),
+            )?,
+            None => false,
+        };
+        store.connection().execute(
+            "UPDATE memory SET created_at = coalesce(?2, created_at), \
+             updated_at = CASE WHEN ?6 THEN ?3 ELSE updated_at END, \
+             uid = CASE WHEN ?5 THEN uid ELSE ?4 END WHERE id = ?1",
+            rusqlite::params![
+                id,
+                v.get("created_at").and_then(Value::as_str),
+                v.get("updated_at").and_then(Value::as_str),
+                uid,
+                deleted || uid.is_none(),
+                v.get("updated_at").is_some(),
+            ],
+        )?;
         report.created += 1;
     }
     Ok(report)
@@ -323,6 +377,32 @@ mod tests {
         };
         assert_eq!(strip(&back), strip(&doc));
         let _ = (rule, anchored);
+    }
+
+    #[test]
+    fn a_retired_namesake_is_restored_and_a_dry_run_counts_the_same() {
+        let src = Store::open_in_memory().unwrap();
+        add(&src, Kind::Rule, "Run the linter", None);
+        let old = add(&src, Kind::Rule, "Run the linter", None);
+        src.retire(old, Some("merged")).unwrap();
+        let doc = export(&src, true).unwrap();
+
+        let dst = Store::open_in_memory().unwrap();
+        let dry = restore(&dst, &doc, true).unwrap();
+        let real = restore(&dst, &doc, false).unwrap();
+        assert_eq!((dry.created, dry.unchanged), (2, 0));
+        assert_eq!(real, dry, "the dry run says what the real run does");
+        let retired: i64 = dst
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM memory WHERE status = 'retired'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(retired, 1, "the retired one came back retired");
+        let again = restore(&dst, &doc, false).unwrap();
+        assert_eq!((again.created, again.unchanged), (0, 2));
     }
 
     #[test]

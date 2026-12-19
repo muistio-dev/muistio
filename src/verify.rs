@@ -274,9 +274,10 @@ pub fn verify_memories(store: &Store, ids: &[i64], depth: Depth) -> Result<Verif
     if anchored.is_empty() {
         return Ok(report);
     }
-    // One transaction for all the check results: hooks call this, and a
-    // commit per anchor costs more than the checks themselves.
-    let tx = store.connection().unchecked_transaction()?;
+    // Check every anchor first, without the write lock (hashing files and
+    // reading git history take time, and hooks of other sessions wait on
+    // the lock); then write all the results in one short transaction.
+    let mut writes: Vec<Write> = Vec::new();
     let mut renames: HashMap<std::path::PathBuf, Vec<(String, String)>> = HashMap::new();
     for m in store.get_many(&anchored)? {
         if m.status == Status::Retired || m.anchors.is_empty() {
@@ -299,7 +300,7 @@ pub fn verify_memories(store: &Store, ids: &[i64], depth: Depth) -> Result<Verif
                     .or_insert_with(|| git_renames(&repo));
                 if let Some(new) = follow_rename(old, known) {
                     let target = a.target.replacen(old, &new, 1);
-                    store.move_anchor(a.id, &new, &target)?;
+                    writes.push(Write::Move(a.id, new.clone(), target.clone()));
                     let moved = Anchor {
                         path: Some(new.clone()),
                         target,
@@ -314,14 +315,7 @@ pub fn verify_memories(store: &Store, ids: &[i64], depth: Depth) -> Result<Verif
             let (state, reason) = match check {
                 Some(c) => {
                     report.anchors_checked += 1;
-                    store.record_anchor_check(
-                        a.id,
-                        c.state,
-                        c.reason.as_deref(),
-                        c.file_size,
-                        c.file_mtime,
-                        c.matched,
-                    )?;
+                    writes.push(Write::Check(a.id, c.clone()));
                     (c.state, c.reason)
                 }
                 None => (a.state, a.reason.clone()),
@@ -337,18 +331,44 @@ pub fn verify_memories(store: &Store, ids: &[i64], depth: Depth) -> Result<Verif
         if !broken.is_empty() {
             let reason = broken.join("; ");
             if m.status != Status::Suspect || m.status_reason.as_deref() != Some(&reason) {
-                store.set_status(m.id, Status::Suspect, Some(&reason))?;
+                writes.push(Write::Status(m.id, Status::Suspect, Some(reason.clone())));
             }
             if m.status != Status::Suspect {
                 report.now_suspect.push((m.id, reason));
             }
         } else if m.status == Status::Suspect {
-            store.set_status(m.id, Status::Active, None)?;
+            writes.push(Write::Status(m.id, Status::Active, None));
             report.now_active.push(m.id);
         }
     }
-    tx.commit()?;
+    if !writes.is_empty() {
+        let tx = store.write_tx()?;
+        for w in writes {
+            match w {
+                Write::Move(id, path, target) => store.move_anchor(id, &path, &target)?,
+                Write::Check(id, c) => store.record_anchor_check(
+                    id,
+                    c.state,
+                    c.reason.as_deref(),
+                    c.file_size,
+                    c.file_mtime,
+                    c.matched,
+                )?,
+                Write::Status(id, status, reason) => {
+                    store.set_status(id, status, reason.as_deref())?
+                }
+            }
+        }
+        tx.commit()?;
+    }
     Ok(report)
+}
+
+/// A result of `verify_memories` to store.
+enum Write {
+    Move(i64, String, String),
+    Check(i64, AnchorCheck),
+    Status(i64, Status, Option<String>),
 }
 
 #[cfg(test)]

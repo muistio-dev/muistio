@@ -129,6 +129,23 @@ fn validate_aliases(aliases: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Memories not retired with the same kind, title and project as `new`
+/// would get: a second note under one title is usually the first one
+/// written again, so `remember` points at them (`muistio merge`).
+pub fn namesakes(store: &Store, new: &NewMemory) -> Result<Vec<i64>> {
+    let clean = sanitize(new);
+    let mut stmt = store.connection().prepare(
+        "SELECT id FROM memory WHERE kind = ?1 AND title = ?2 AND project IS ?3 \
+         AND status != 'retired' ORDER BY id",
+    )?;
+    let ids = stmt
+        .query_map(params![clean.kind, clean.title, clean.project], |r| {
+            r.get(0)
+        })?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    Ok(ids)
+}
+
 /// `new` with private blocks and secrets removed from title, body and
 /// aliases. A title left empty by a private block falls back to the body.
 pub fn sanitize(new: &NewMemory) -> NewMemory {
@@ -167,7 +184,7 @@ fn validate(new: &NewMemory) -> Result<()> {
 pub fn write(store: &Store, new: &NewMemory, approval: Approval) -> Result<WriteOutcome> {
     let new = &sanitize(new);
     validate(new)?;
-    let tx = store.connection().unchecked_transaction()?;
+    let tx = store.write_tx()?;
     if let Approval::Suggestion(sid) = approval {
         let status: Option<SuggestionStatus> = tx
             .query_row("SELECT status FROM suggestion WHERE id = ?1", [sid], |r| {
@@ -186,7 +203,7 @@ pub fn write(store: &Store, new: &NewMemory, approval: Approval) -> Result<Write
     let outcome = match existing {
         Some((id, true)) => WriteOutcome::Unchanged(id),
         Some((id, false)) => {
-            store::update_memory(&tx, id, new)?;
+            store::update_memory(&tx, id, new, store::Aliases::Keep)?;
             WriteOutcome::Updated(id)
         }
         None => WriteOutcome::Created(store::insert_memory(&tx, new, approval.origin())?),
@@ -240,7 +257,7 @@ pub fn edit_aliases(
 pub fn merge(store: &Store, keep: i64, others: &[i64]) -> Result<()> {
     ensure!(!others.is_empty(), "nothing to merge");
     ensure!(!others.contains(&keep), "cannot merge #{keep} into itself");
-    let tx = store.connection().unchecked_transaction()?;
+    let tx = store.write_tx()?;
     let Some(target) = store.get(keep)? else {
         bail!("no memory #{keep}");
     };
@@ -321,7 +338,7 @@ pub fn unscrubbed(store: &Store) -> Result<(Vec<i64>, Vec<i64>)> {
 /// in place and in one transaction. Returns how many of each changed.
 pub fn scrub_stored(store: &Store) -> Result<(usize, usize)> {
     let (memories, suggestions) = unscrubbed(store)?;
-    let tx = store.connection().unchecked_transaction()?;
+    let tx = store.write_tx()?;
     for &id in &memories {
         let m = store.get(id)?.expect("listed above");
         let clean = sanitize(&NewMemory {
@@ -520,6 +537,35 @@ mod tests {
     fn approving_a_missing_suggestion_fails() {
         let store = Store::open_in_memory().unwrap();
         assert!(approve(&store, 42, ApproveEdits::default()).is_err());
+    }
+
+    #[test]
+    fn a_second_note_under_one_title_is_pointed_out() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(
+            namesakes(&store, &mem("Run the linter"))
+                .unwrap()
+                .is_empty()
+        );
+        let first = write(&store, &mem("Run the linter"), Approval::Explicit)
+            .unwrap()
+            .id();
+        let other = mem("Run the formatter");
+        assert!(namesakes(&store, &other).unwrap().is_empty());
+        assert_eq!(
+            namesakes(&store, &mem("Run the linter")).unwrap(),
+            vec![first]
+        );
+        store.retire(first, None).unwrap();
+        assert!(
+            namesakes(&store, &mem("Run the linter"))
+                .unwrap()
+                .is_empty(),
+            "a retired namesake is not in the way"
+        );
+        let note = crate::commands::namesake_note(9, &[first]).unwrap();
+        assert!(note.contains(&format!("muistio merge {first} 9")), "{note}");
+        assert_eq!(crate::commands::namesake_note(9, &[]), None);
     }
 
     #[test]

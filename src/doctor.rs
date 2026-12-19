@@ -81,7 +81,8 @@ const NEGATION_SPAN: usize = 2;
 /// Content words of a text, in order: folded, stemmed, no stopwords. Short
 /// words are kept when they contain a digit (`02`, `14`), so times compare.
 pub fn words(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
+    crate::redact::searchable(text)
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(fold)
         .filter(|w| {
@@ -448,6 +449,11 @@ mod tests {
         assert_eq!(
             words("Backups run at 02:00, not Päivämäärä"),
             vec!["backu", "run", "02", "00", "not", "paiva"]
+        );
+        assert_eq!(
+            words("Deploy key [REDACTED:github-token]"),
+            vec!["deplo", "key"],
+            "two notes sharing only placeholders are not alike"
         );
     }
 
