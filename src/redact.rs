@@ -45,8 +45,24 @@ const PREFIXES: &[(&str, usize, &str)] = &[
 ];
 
 /// Key names whose assigned value is a secret (compared lowercase, with `-`
-/// read as `_`).
+/// read as `_`), in English and in the languages notes are written in:
+/// Turkish (şifre, parola), Finnish (salasana), Swedish (lösenord), Danish
+/// and Norwegian (adgangskode, passord), German (Passwort, Kennwort), Dutch
+/// (wachtwoord), French (mot de passe) and Spanish (contraseña).
 const SECRET_KEYS: &[&str] = &[
+    "şifre",
+    "sifre",
+    "parola",
+    "salasana",
+    "lösenord",
+    "losenord",
+    "adgangskode",
+    "passord",
+    "passwort",
+    "kennwort",
+    "wachtwoord",
+    "mot_de_passe",
+    "contraseña",
     "password",
     "passwd",
     "pwd",
@@ -284,17 +300,32 @@ fn strip_assignments(text: &str, count: &mut usize) -> String {
         }
         // The key: token characters (and quotes) right before the operator.
         let key_end = text[..i].trim_end_matches(['"', '\'', ' ']).len();
-        let key_start = text[..key_end]
-            .char_indices()
-            .rfind(|&(_, c)| !is_token_char(c))
-            .map_or(0, |(j, c)| j + c.len_utf8());
-        let key = text[key_start..key_end]
-            .to_ascii_lowercase()
-            .replace('-', "_");
-        let is_secret_key = !key.is_empty()
-            && SECRET_KEYS
-                .iter()
-                .any(|k| key == *k || key.ends_with(&format!("_{k}")));
+        // Read three ways: as letters of any script (`şifre`, `lösenord`);
+        // as ASCII token characters only, so a key written right after text
+        // in another script (`DBのpassword`) is still found; and with the
+        // spaces of a key of several words (`mot de passe`). Lowercasing
+        // `İ` leaves a combining dot, which is dropped (`ŞİFRE`).
+        let key_of = |part_of_key: &dyn Fn(char) -> bool| {
+            let start = text[..key_end]
+                .char_indices()
+                .rfind(|&(_, c)| !part_of_key(c))
+                .map_or(0, |(j, c)| j + c.len_utf8());
+            text[start..key_end]
+                .to_lowercase()
+                .replace('\u{307}', "")
+                .replace(['-', ' '], "_")
+        };
+        let is_secret = |key: &str| {
+            !key.is_empty()
+                && SECRET_KEYS
+                    .iter()
+                    .any(|k| key == *k || key.ends_with(&format!("_{k}")))
+        };
+        let is_secret_key = is_secret(&key_of(&|c| is_token_char(c) || c.is_alphabetic()))
+            || is_secret(&key_of(&is_token_char))
+            || is_secret(&key_of(&|c| {
+                is_token_char(c) || c.is_alphabetic() || c == ' '
+            }));
         if !is_secret_key {
             i += 1;
             continue;
@@ -537,6 +568,44 @@ mod tests {
             clean("STRIPE_SECRET_KEY: abcdef123"),
             "STRIPE_SECRET_KEY: [REDACTED:secret]"
         );
+        // A capital dotted I, and a key of several words.
+        for t in [
+            "ŞİFRE: Hunter2x9",
+            "Şİfre=Hunter2x9",
+            "mot de passe: Hunter2x9",
+        ] {
+            assert!(clean(t).contains("[REDACTED:secret]"), "{t}");
+        }
+        // A key right after text in another script.
+        for t in ["DBのpassword=Hunter2x9", "数据库password=Hunter2x9"] {
+            assert!(clean(t).ends_with("password=[REDACTED:secret]"), "{t}");
+        }
+        // The same in the languages notes are written in.
+        for key in [
+            "şifre",
+            "Şifre",
+            "sifre",
+            "parola",
+            "salasana",
+            "Salasana",
+            "lösenord",
+            "adgangskode",
+            "passord",
+            "Passwort",
+            "Kennwort",
+            "wachtwoord",
+            "contraseña",
+            "db_şifre",
+            "veritabani-sifre",
+        ] {
+            for op in ["=", ": "] {
+                assert_eq!(
+                    clean(&format!("{key}{op}Hunter2x9 ok")),
+                    format!("{key}{op}[REDACTED:secret] ok"),
+                    "{key}{op}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -558,6 +627,9 @@ mod tests {
             "MAIL_USER=MAIL_PASS=token)",
             "password=hunter",
             "Ä:n ALV: 25,5 · tämä=työ · şifre: yok",
+            "salasana: vaihdettu",
+            "şifre: değiştirildi",
+            "token: 1500/2000",
         ] {
             assert_eq!(clean(t), t, "{t}");
         }

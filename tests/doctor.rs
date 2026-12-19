@@ -149,7 +149,8 @@ fn merge_moves_anchors_and_aliases_retires_and_links() {
     assert_eq!(o.status, Status::Retired);
     assert_eq!(
         o.status_reason.as_deref(),
-        Some(&*format!("merged into #{keep}"))
+        Some(&*gate::merged_reason(&k.title)),
+        "a title, not a number: the reason syncs to other machines"
     );
     assert_eq!(
         store.links_from(keep).unwrap(),

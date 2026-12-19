@@ -442,6 +442,12 @@ impl Pass<'_> {
     ) -> Result<()> {
         let theirs_all = file_content(file);
         if content(m) == theirs_all {
+            // The same memory, changed later there (both retired it, say):
+            // take the later stamp too, so every machine weighs a deletion
+            // against the same time and settles the same way.
+            if file_stamp > stamp(m) {
+                set_stamp(self.store, m.id, None, file_stamp)?;
+            }
             return Ok(());
         }
         let newer = file_wins(file_stamp, &theirs_all, stamp(m), &content(m));
@@ -549,8 +555,15 @@ pub fn sync_files(store: &Store, dir: &Path) -> Result<SyncReport> {
         if current
             .as_ref()
             // A secret the file holds that this build redacts is written
-            // over, though the memory did not change.
-            .is_some_and(|v| !is_tombstone(v) && file_content_as_is(v) == content(&m))
+            // over, though the memory did not change; so is a file with an
+            // older stamp for the same memory (written again elsewhere
+            // after a deletion, say), so every machine ends on the later
+            // stamp and weighs the next deletion against it.
+            .is_some_and(|v| {
+                !is_tombstone(v)
+                    && file_content_as_is(v) == content(&m)
+                    && v.get("updated_at").and_then(Value::as_str) >= Some(stamp(&m))
+            })
         {
             continue;
         }
@@ -680,12 +693,33 @@ fn start_at(dir: &Path, tip: &str) -> Result<()> {
     let top = Path::new(&top);
     let missing = git(top, &["ls-files", "--deleted", "-z"])?;
     let missing: Vec<&str> = missing.split('\0').filter(|f| !f.is_empty()).collect();
-    if !missing.is_empty() {
+    for batch in batches(&missing, CMDLINE_BUDGET) {
         let mut args = vec!["checkout", "--quiet", "--"];
-        args.extend(missing);
+        args.extend(batch);
         git(top, &args)?;
     }
     Ok(())
+}
+
+/// How many characters of paths one git command line may carry: Windows
+/// stops a command line at 32,767 characters, and a repository can hold
+/// thousands of files.
+const CMDLINE_BUDGET: usize = 8_000;
+
+/// `paths` in runs whose lengths (with a separator each) stay within
+/// `budget`; a single longer path is a run of its own.
+fn batches<'a>(paths: &[&'a str], budget: usize) -> Vec<Vec<&'a str>> {
+    let mut out: Vec<Vec<&'a str>> = Vec::new();
+    let mut used = 0;
+    for &p in paths {
+        if out.is_empty() || used + p.len() + 1 > budget {
+            out.push(Vec::new());
+            used = 0;
+        }
+        out.last_mut().expect("pushed").push(p);
+        used += p.len() + 1;
+    }
+    out
 }
 
 /// Merge `tip` into HEAD. Conflicts in memory files are settled by taking
@@ -916,7 +950,8 @@ mod tests {
             Approval::Explicit,
         )
         .unwrap();
-        // B imported the same note on its own: same uid, no duplicate.
+        // B imported the same note on its own, later: same uid, no duplicate.
+        std::thread::sleep(std::time::Duration::from_millis(5));
         gate::write(
             &b,
             &note("Imported note", Some("claude-memory:x.md")),
@@ -930,7 +965,9 @@ mod tests {
         let r = sync_files(&a, dir.path()).unwrap();
         assert_eq!((r.created, r.written), (0, 2));
         let r = sync_files(&b, dir.path()).unwrap();
-        assert_eq!((r.created, r.written), (1, 1), "{r:?}");
+        // "Only on B", and the imported note: B wrote it later, and the
+        // later stamp goes to the folder so both machines keep it.
+        assert_eq!((r.created, r.written), (1, 2), "{r:?}");
         // A has "Only on B" active before B retires it.
         assert_eq!(sync_files(&a, dir.path()).unwrap().created, 1);
         b.retire(gone, Some("obsolete")).unwrap();
@@ -1402,6 +1439,21 @@ mod tests {
         gate::write(&c, &note("From C", None), Approval::Explicit).unwrap();
         let r = sync(&c, &clone.join("mem")).unwrap();
         assert!(r.git.contains(&"pushed".to_string()), "{:?}", r.git);
+    }
+
+    #[test]
+    fn paths_go_to_git_in_command_lines_of_bounded_length() {
+        let names: Vec<String> = (0..5000).map(|i| format!("docs/file-{i:05}.md")).collect();
+        let paths: Vec<&str> = names.iter().map(String::as_str).collect();
+        let runs = batches(&paths, CMDLINE_BUDGET);
+        assert!(runs.len() > 1);
+        assert_eq!(runs.concat(), paths, "every path once, in order");
+        for run in &runs {
+            assert!(run.iter().map(|p| p.len() + 1).sum::<usize>() <= CMDLINE_BUDGET);
+        }
+        let long = "x".repeat(CMDLINE_BUDGET * 2);
+        assert_eq!(batches(&[long.as_str(), "a"], CMDLINE_BUDGET).len(), 2);
+        assert!(batches(&[], CMDLINE_BUDGET).is_empty());
     }
 
     #[test]
@@ -2049,5 +2101,263 @@ mod tests {
             .unwrap();
         sync_files(&b, dir.path()).unwrap();
         assert_eq!(sync_files(&a, dir.path()).unwrap().future.len(), 1);
+    }
+
+    /// Seeded random sequences of what people do on several machines. After
+    /// every sequence the machines settle and must agree; four reviews each
+    /// found a new order of operations, so this tries thousands of orders.
+    #[test]
+    fn random_operations_on_several_machines_settle_to_one_state() {
+        let seeds: u64 = std::env::var("MUISTIO_PROPERTY_SEEDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(40);
+        let first: u64 = std::env::var("MUISTIO_PROPERTY_FIRST")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        // Seeds that once found something, always run: 272 and 1500 found
+        // machines keeping different stamps for the same memory, so a later
+        // deletion could hold on one and not the other.
+        for seed in [2, 189, 272, 1500].into_iter().chain(first..first + seeds) {
+            run_sequence(seed, 3, 40);
+        }
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn uid_of(store: &Store, id: i64) -> Option<String> {
+        store
+            .connection()
+            .query_row("SELECT uid FROM memory WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn everything(store: &Store) -> Vec<Memory> {
+        store
+            .list(&ListFilter {
+                statuses: vec![Status::Active, Status::Suspect, Status::Retired],
+                limit: 10_000,
+                ..ListFilter::default()
+            })
+            .unwrap()
+    }
+
+    /// What two machines must agree on, uid included.
+    /// uid, title, body, status and aliases.
+    type Row = (Option<String>, String, String, String, Vec<String>);
+
+    fn state(store: &Store) -> Vec<Row> {
+        let mut v: Vec<_> = everything(store)
+            .into_iter()
+            .map(|m| {
+                let mut aliases = m.aliases.clone();
+                aliases.sort();
+                (
+                    uid_of(store, m.id),
+                    m.title,
+                    m.body,
+                    m.status.as_str().to_string(),
+                    aliases,
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn run_sequence(seed: u64, machines: usize, steps: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut stores: Vec<Store> = (0..machines)
+            .map(|_| Store::open_in_memory().unwrap())
+            .collect();
+        let mut log: Vec<String> = Vec::new();
+        let mut deleted: HashMap<String, String> = HashMap::new();
+        let mut retired: Vec<String> = Vec::new();
+        let titles = ["Alpha", "Beta", "Gamma"];
+        let bodies = ["first text", "second text"];
+        for _ in 0..steps {
+            let m = rng.below(machines);
+            let s = &stores[m];
+            let live: Vec<Memory> = everything(s)
+                .into_iter()
+                .filter(|x| x.status != Status::Retired)
+                .collect();
+            let pick = |rng: &mut Rng| live[rng.below(live.len())].clone();
+            match rng.below(9) {
+                0 | 1 => {
+                    let title = titles[rng.below(titles.len())];
+                    let keyed = rng.below(4) == 0;
+                    let new = NewMemory {
+                        kind: Kind::Rule,
+                        title: title.into(),
+                        body: bodies[rng.below(bodies.len())].into(),
+                        project: None,
+                        anchors: Vec::new(),
+                        source_key: keyed.then(|| format!("claude-memory:{title}.md")),
+                        aliases: Vec::new(),
+                    };
+                    log.push(format!("{m}: write {title} keyed={keyed}"));
+                    let _ = gate::write(s, &new, Approval::Explicit);
+                }
+                2 if !live.is_empty() => {
+                    let x = pick(&mut rng);
+                    let body = format!("edit {}", rng.below(1000));
+                    log.push(format!("{m}: edit #{} -> {body}", x.id));
+                    let new = NewMemory {
+                        kind: x.kind,
+                        title: x.title.clone(),
+                        body,
+                        project: x.project.clone(),
+                        anchors: Vec::new(),
+                        source_key: x.source_key.clone(),
+                        aliases: x.aliases.clone(),
+                    };
+                    store::update_memory(s.connection(), x.id, &new, store::Aliases::Replace)
+                        .unwrap();
+                    s.connection()
+                        .execute(
+                            "UPDATE memory SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
+                            [x.id],
+                        )
+                        .unwrap();
+                }
+                3 if !live.is_empty() => {
+                    let x = pick(&mut rng);
+                    let alias = format!("a{}", rng.below(5));
+                    log.push(format!("{m}: alias #{} +{alias}", x.id));
+                    gate::edit_aliases(s, x.id, &[alias], &[], false).unwrap();
+                }
+                4 if !live.is_empty() => {
+                    let x = pick(&mut rng);
+                    log.push(format!("{m}: retire #{}", x.id));
+                    s.retire(x.id, Some("obsolete")).unwrap();
+                    if let Some(u) = uid_of(s, x.id) {
+                        retired.push(u);
+                    }
+                }
+                5 if !live.is_empty() => {
+                    let x = pick(&mut rng);
+                    log.push(format!("{m}: delete #{}", x.id));
+                    let uid =
+                        uid_of(s, x.id).or_else(|| x.source_key.as_deref().map(uid_for_source));
+                    s.delete(x.id).unwrap();
+                    // The deletion of this memory, with its time (a
+                    // hand-written memory never synced has no uid to record).
+                    if let Some(u) = uid
+                        && let Some(at) = s.deleted_uids().unwrap().remove(&u)
+                    {
+                        // Deleted: whatever is written later is a new note.
+                        retired.retain(|r| *r != u);
+                        let latest = deleted.entry(u).or_default();
+                        if at > *latest {
+                            *latest = at;
+                        }
+                    }
+                }
+                6 => {
+                    // Wipe this machine and restore it from its own export,
+                    // taken right after a sync.
+                    log.push(format!("{m}: sync, export, restore"));
+                    sync_files(s, dir.path()).unwrap();
+                    let doc = crate::transfer::export(s, true).unwrap();
+                    let fresh = Store::open_in_memory().unwrap();
+                    crate::transfer::restore(&fresh, &doc, false).unwrap();
+                    stores[m] = fresh;
+                }
+                _ => {
+                    log.push(format!("{m}: sync"));
+                    sync_files(s, dir.path()).unwrap();
+                }
+            }
+            tick_ms();
+            if std::env::var_os("MUISTIO_PROPERTY_TRACE").is_some() {
+                eprintln!("after {}", log.last().map_or("", String::as_str));
+                for (i, s) in stores.iter().enumerate() {
+                    for m in everything(s) {
+                        let at: (String, Option<String>) = s
+                            .connection()
+                            .query_row(
+                                "SELECT created_at, updated_at FROM memory WHERE id = ?1",
+                                [m.id],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .unwrap();
+                        eprintln!(
+                            "  m{i} #{} {:?} {} {:?} {} {at:?}",
+                            m.id,
+                            uid_of(s, m.id),
+                            m.title,
+                            m.body,
+                            m.status.as_str()
+                        );
+                    }
+                    eprintln!("  m{i} deleted {:?}", s.deleted_uids().unwrap());
+                }
+            }
+        }
+        let trail = || format!("seed {seed}:\n{}", log.join("\n"));
+        for _ in 0..3 {
+            for s in &stores {
+                sync_files(s, dir.path()).unwrap_or_else(|e| panic!("{e:#}\n{}", trail()));
+            }
+        }
+        for (i, s) in stores.iter().enumerate() {
+            let r = sync_files(s, dir.path()).unwrap();
+            assert_eq!(
+                (r.created, r.updated, r.retired, r.deleted, r.written),
+                (0, 0, 0, 0, 0),
+                "machine {i} not settled: {r:?}\n{}",
+                trail()
+            );
+        }
+        let first = state(&stores[0]);
+        for (i, s) in stores.iter().enumerate().skip(1) {
+            assert_eq!(state(s), first, "machine {i} differs from 0\n{}", trail());
+        }
+        for (uid, title, _, status, _) in &first {
+            let Some(uid) = uid else { continue };
+            // A tombstone deletes a memory everywhere unless it was changed
+            // after the deletion (README).
+            if let Some(at) = deleted.get(uid) {
+                let stamp: String = stores[0]
+                    .connection()
+                    .query_row(
+                        "SELECT coalesce(updated_at, created_at) FROM memory WHERE uid = ?1",
+                        [uid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    stamp > *at,
+                    "deleted {title} ({uid}) at {at} is back, last changed {stamp}\n{}",
+                    trail()
+                );
+            }
+            if retired.contains(uid) {
+                assert_eq!(
+                    status,
+                    "retired",
+                    "retired {title} ({uid}) is active\n{}",
+                    trail()
+                );
+            }
+        }
+    }
+
+    fn tick_ms() {
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
 }

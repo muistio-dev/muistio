@@ -16,11 +16,36 @@ pub fn database_path(explicit: Option<&Path>) -> Result<PathBuf> {
     Ok(home.join(".muistio").join("muistio.db"))
 }
 
-/// Where hooks log their internal errors: `$MUISTIO_LOG`, then
-/// `~/.muistio/muistio.log`.
+/// The log beside the database this process opened last.
+static LOG_BESIDE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Log beside this database from now on: `muistio.log` in its folder. For
+/// the default store that is `~/.muistio/muistio.log`; a store elsewhere
+/// (`--db`, a test, a copy) keeps its errors out of the default store's log.
+pub fn log_beside(db: &Path) {
+    if let Some(dir) = db.parent().filter(|d| !d.as_os_str().is_empty())
+        && let Ok(mut beside) = LOG_BESIDE.lock()
+    {
+        *beside = Some(dir.join("muistio.log"));
+    }
+}
+
+/// Where hooks log their internal errors: `$MUISTIO_LOG`, else beside the
+/// database in use, else `~/.muistio/muistio.log` (a unit test build, with
+/// no database file, logs to the temporary folder instead).
 pub fn log_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("MUISTIO_LOG").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(path));
+    }
+    default_log_path()
+}
+
+fn default_log_path() -> Option<PathBuf> {
+    if let Some(beside) = LOG_BESIDE.lock().ok().and_then(|b| b.clone()) {
+        return Some(beside);
+    }
+    if cfg!(test) {
+        return Some(std::env::temp_dir().join("muistio-unit-tests.log"));
     }
     std::env::home_dir().map(|h| h.join(".muistio").join("muistio.log"))
 }
@@ -161,6 +186,25 @@ pub fn git_root(path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_store_elsewhere_never_logs_into_the_default_store_log() {
+        let real = std::env::home_dir().map(|h| h.join(".muistio"));
+        // Unit tests: whatever store another test opened last.
+        let path = default_log_path().unwrap();
+        assert!(
+            real.as_ref().is_none_or(|r| !path.starts_with(r)),
+            "{path:?}"
+        );
+        // A database in another folder logs beside itself.
+        let dir = tempfile::tempdir().unwrap();
+        crate::store::Store::open(&dir.path().join("m.db")).unwrap();
+        let path = default_log_path().unwrap();
+        assert!(
+            real.as_ref().is_none_or(|r| !path.starts_with(r)),
+            "{path:?}"
+        );
+    }
 
     #[test]
     fn log_stamps_are_readable_utc() {

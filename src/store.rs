@@ -319,6 +319,41 @@ const MIGRATIONS: &[&str] = &[
         DELETE FROM deleted_uid WHERE uid = new.uid;
     END;
     "#,
+    // v16: the index triggers call `muistio_index_text_v2`. Every build
+    // since v10 registered `muistio_index_text`, each with its own idea of
+    // what to index (v14 blanked placeholders), so a process opened before
+    // an upgrade kept writing the index its own way and nothing noticed. A
+    // name no older build has makes such a process's write fail instead.
+    // When what the function returns changes, it gets a new name and a
+    // migration like this one (a test pins its output).
+    r#"
+    DROP TRIGGER memory_ai;
+    DROP TRIGGER memory_ad;
+    DROP TRIGGER memory_au;
+    CREATE TRIGGER memory_ai AFTER INSERT ON memory BEGIN
+        INSERT INTO memory_fts(rowid, title, body, aliases) VALUES (new.id,
+            muistio_index_text_v2(new.title), muistio_index_text_v2(new.body),
+            muistio_index_text_v2(new.aliases));
+    END;
+    CREATE TRIGGER memory_ad AFTER DELETE ON memory BEGIN
+        INSERT INTO memory_fts(memory_fts, rowid, title, body, aliases) VALUES ('delete', old.id,
+            muistio_index_text_v2(old.title), muistio_index_text_v2(old.body),
+            muistio_index_text_v2(old.aliases));
+    END;
+    CREATE TRIGGER memory_au AFTER UPDATE OF title, body, aliases ON memory BEGIN
+        INSERT INTO memory_fts(memory_fts, rowid, title, body, aliases) VALUES ('delete', old.id,
+            muistio_index_text_v2(old.title), muistio_index_text_v2(old.body),
+            muistio_index_text_v2(old.aliases));
+        INSERT INTO memory_fts(rowid, title, body, aliases) VALUES (new.id,
+            muistio_index_text_v2(new.title), muistio_index_text_v2(new.body),
+            muistio_index_text_v2(new.aliases));
+    END;
+    INSERT INTO memory_fts(memory_fts) VALUES ('delete-all');
+    INSERT INTO memory_fts(rowid, title, body, aliases)
+        SELECT id, muistio_index_text_v2(title), muistio_index_text_v2(body),
+            muistio_index_text_v2(aliases)
+        FROM memory;
+    "#,
 ];
 
 /// Sessions whose last injection is older than this many days are folded
@@ -337,7 +372,7 @@ const BASE_SESSION: &str = "CASE WHEN instr(session_id, '/') > 0 \
 /// v14 fill the index again, v11 rewrites every row, v12 rebuilds an index. Upgrading
 /// an existing store through one of them leaves its old pages free, often
 /// a quarter of the file or more, so the upgrade ends with a VACUUM.
-const REWRITING: &[usize] = &[10, 11, 12, 14];
+const REWRITING: &[usize] = &[10, 11, 12, 14, 16];
 
 pub struct Store {
     conn: Connection,
@@ -510,11 +545,18 @@ fn set_wal(conn: &Connection) -> rusqlite::Result<()> {
     }
 }
 
+/// What the index holds for `text` (`muistio_index_text_v2`).
+fn index_text(text: &str) -> String {
+    let text = crate::redact::searchable(text);
+    crate::cjk::index_text(&text).into_owned()
+}
+
 const NOW_SQL: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
 impl Store {
     /// Open (creating if needed) the database and bring its schema up to date.
     pub fn open(path: &Path) -> Result<Self> {
+        crate::paths::log_beside(path);
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("cannot create {}", dir.display()))?;
@@ -573,16 +615,27 @@ impl Store {
         )
         .context("cannot set up the database connection")?;
         persist_wal(&conn);
+        // `muistio_index_text` only for migrations v10 and v14, which call it
+        // before v16 renames it (see v16).
+        for name in ["muistio_index_text", "muistio_index_text_v2"] {
+            conn.create_scalar_function(
+                name,
+                1,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                    | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+                |ctx| {
+                    let text: String = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                    Ok(index_text(&text))
+                },
+            )?;
+        }
+        // The schema this build knows; see `guard_writes`.
         conn.create_scalar_function(
-            "muistio_index_text",
-            1,
+            "muistio_build_schema",
+            0,
             rusqlite::functions::FunctionFlags::SQLITE_UTF8
                 | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
-            |ctx| {
-                let text: String = ctx.get::<Option<String>>(0)?.unwrap_or_default();
-                let text = crate::redact::searchable(&text);
-                Ok(crate::cjk::index_text(&text).into_owned())
-            },
+            |_| Ok(MIGRATIONS.len() as i64),
         )?;
         conn.create_scalar_function(
             "muistio_size",
@@ -870,7 +923,6 @@ impl Store {
             .optional()?)
     }
 
-    /// Set the note hash of a deletion that had none (it came by sync).
     pub fn set_deleted_hash(&self, source_key: &str, hash: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE deleted_uid SET source_hash = ?2 WHERE uid = ?1 AND source_hash IS NULL",
@@ -1600,6 +1652,47 @@ fn schema_of(conn: &Connection) -> Result<usize> {
 /// the backup is taken, and every step runs in one transaction, so a
 /// store is either at its old version or at the new one. Returns the
 /// version the store was at (the new one if there was nothing to do).
+/// Make every table refuse writes from a build that knows an older schema.
+/// A long-lived process (the MCP server, `serve`) keeps its connection open
+/// while a newer muistio upgrades the store, and would otherwise go on
+/// writing rows the way its own schema wanted. Each upgrade puts a trigger
+/// before every insert, update and delete of every table, comparing the
+/// writer's `muistio_build_schema()` with the schema it upgraded to: a
+/// build that knows less is refused with a message, and a build from
+/// before v16, which has no such function, fails on the missing function.
+/// Tables added by later migrations are covered by the upgrade that adds
+/// them; a test checks that every table is.
+fn guard_writes(conn: &Connection) -> Result<()> {
+    let tables: Vec<String> = conn
+        .prepare(
+            // A virtual table takes no trigger: the FTS index is written
+            // through `memory`'s own triggers, which this guards.
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+             AND sql NOT LIKE 'CREATE VIRTUAL%' AND name NOT LIKE 'memory\\_fts%' ESCAPE '\\'",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let version = MIGRATIONS.len();
+    let mut sql = String::new();
+    let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+    for table in &tables {
+        for op in ["INSERT", "UPDATE", "DELETE"] {
+            let name = quote(&format!("guard_{table}_{}", op.to_lowercase()));
+            let table = quote(table);
+            sql.push_str(&format!(
+                "DROP TRIGGER IF EXISTS {name};\n\
+                 CREATE TRIGGER {name} BEFORE {op} ON {table} \
+                 WHEN muistio_build_schema() < {version} BEGIN \
+                 SELECT RAISE(ABORT, 'a newer muistio upgraded the database to schema v{version}; \
+                 restart this Claude Code session'); END;\n"
+            ));
+        }
+    }
+    conn.execute_batch(&sql)
+        .context("cannot guard the tables")?;
+    Ok(())
+}
+
 fn upgrade_locked(
     conn: &mut Connection,
     backup_path: fn(&Path, usize) -> std::path::PathBuf,
@@ -1615,6 +1708,9 @@ fn upgrade_locked(
             conn.execute_batch(sql)
                 .with_context(|| format!("migration v{} failed", i + 1))?;
             conn.pragma_update(None, "user_version", (i + 1) as i64)?;
+        }
+        if current < MIGRATIONS.len() {
+            guard_writes(conn)?;
         }
         Ok(current)
     };
@@ -2050,6 +2146,183 @@ mod tests {
         let err = old.write_tx().expect_err("refused");
         assert!(format!("{err:#}").contains("restart"), "{err:#}");
     }
+
+    #[test]
+    fn a_table_the_owner_added_does_not_stop_the_guard() {
+        // A virtual table takes no trigger, and a name with a space must be
+        // quoted; either once made the upgrade fail, and every command with it.
+        let store = Store::open_in_memory().unwrap();
+        let c = store.connection();
+        c.execute_batch(
+            "CREATE VIRTUAL TABLE notes_index USING fts5(body);\n\
+             CREATE TABLE \"my notes\" (body TEXT);",
+        )
+        .unwrap();
+        guard_writes(c).unwrap();
+        let n: i64 = c
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' \
+                 AND tbl_name = 'my notes'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn every_table_refuses_writes_from_a_build_that_knows_less() {
+        let store = Store::open_in_memory().unwrap();
+        let c = store.connection();
+        let tables: Vec<String> = c
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' \
+                 AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'memory_fts%'",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(tables.len() > 5, "{tables:?}");
+        for t in &tables {
+            for op in ["insert", "update", "delete"] {
+                let n: i64 = c
+                    .query_row(
+                        "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                        [format!("guard_{t}_{op}")],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(n, 1, "{t} has no {op} guard");
+            }
+        }
+        crate::gate::write(
+            &store,
+            &crate::model::NewMemory {
+                kind: crate::model::Kind::Fact,
+                title: "kept".into(),
+                body: "kept".into(),
+                project: None,
+                anchors: Vec::new(),
+                source_key: None,
+                aliases: Vec::new(),
+            },
+            crate::gate::Approval::Explicit,
+        )
+        .unwrap();
+        store
+            .log_injection("s", "UserPromptSubmit", &[(1, 10)])
+            .unwrap();
+        // This build, told it knows one schema less, is refused on every
+        // kind of write, whatever path the write takes.
+        c.create_scalar_function(
+            "muistio_build_schema",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            |_| Ok(MIGRATIONS.len() as i64 - 1),
+        )
+        .unwrap();
+        for (what, err) in [
+            ("retire", store.retire(1, Some("x")).map(|_| ()).err()),
+            ("reset_context", store.reset_context("s").err()),
+            ("mark_used", store.mark_used("s", &[1]).map(|_| ()).err()),
+            (
+                "log_injection",
+                store
+                    .log_injection("t", "UserPromptSubmit", &[(1, 10)])
+                    .err(),
+            ),
+            ("delete", store.delete(1).map(|_| ()).err()),
+        ] {
+            let err = err.unwrap_or_else(|| panic!("{what} was not refused"));
+            assert!(format!("{err:#}").contains("restart"), "{what}: {err:#}");
+        }
+    }
+
+    #[test]
+    fn a_process_of_an_older_build_cannot_write_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("m.db");
+        drop(Store::open(&db).unwrap());
+        // An older build registers the functions it knew, under their old names.
+        let old = Connection::open(&db).unwrap();
+        for name in ["muistio_index_text", "muistio_size"] {
+            old.create_scalar_function(
+                name,
+                1,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                |ctx| Ok(ctx.get::<Option<String>>(0)?.unwrap_or_default()),
+            )
+            .unwrap();
+        }
+        let err = old
+            .execute(
+                "INSERT INTO memory (kind, origin, title, body) VALUES ('fact', 'explicit', 't', 'b')",
+                [],
+            )
+            .expect_err("refused");
+        // Refused before the row is written: by the write guard, which a
+        // build before v16 cannot call, and failing that by the index.
+        assert!(
+            err.to_string().contains("no such function: muistio_"),
+            "{err}"
+        );
+        old.create_scalar_function(
+            "muistio_build_schema",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            |_| Ok(MIGRATIONS.len() as i64),
+        )
+        .unwrap();
+        let err = old
+            .execute(
+                "INSERT INTO memory (kind, origin, title, body) VALUES ('fact', 'explicit', 't', 'b')",
+                [],
+            )
+            .expect_err("refused");
+        assert!(err.to_string().contains("muistio_index_text_v2"), "{err}");
+    }
+
+    /// The index is only right while every row in it was written by the same
+    /// function. If this test fails because the output was meant to change,
+    /// give the function a new name and add a migration that recreates the
+    /// triggers and fills the index again (see v16); do not just update the
+    /// expected values.
+    #[test]
+    fn what_the_index_and_size_functions_return_is_pinned() {
+        let store = Store::open_in_memory().unwrap();
+        let call = |f: &str, text: &str| -> String {
+            store
+                .connection()
+                .query_row(&format!("SELECT CAST({f}(?1) AS TEXT)"), [text], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        let cases = [
+            "Deploy to beta before prod",
+            "token [REDACTED:github-token] rotated",
+            "東京で会議",
+            "ALV-kanta 25,5 % ja KDV",
+        ];
+        let got: Vec<(String, String)> = cases
+            .iter()
+            .map(|c| (call("muistio_index_text_v2", c), call("muistio_size", c)))
+            .collect();
+        assert_eq!(
+            got,
+            PINNED.map(|(a, b)| (a.to_string(), b.to_string())),
+            "{got:?}"
+        );
+    }
+
+    const PINNED: [(&str, &str); 4] = [
+        ("Deploy to beta before prod", "26"),
+        ("token   rotated", "37"),
+        (" 東京 京で で会 会議 ", "16"),
+        ("ALV-kanta 25,5 % ja KDV", "23"),
+    ];
 
     #[test]
     fn a_damaged_database_points_to_its_backups() {

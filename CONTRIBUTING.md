@@ -23,6 +23,8 @@ muistio eval eval/multilingual/cases.json
 
 Both must still print `thresholds: met`, with no forbidden or silent failures. Compare case by case, not only the totals: a change that fixes two cases and breaks one shows the same recall as one that fixes one. Put the numbers in the commit message.
 
+Sync is also checked by seeded random sequences of edits, aliases, retirements, deletions, restores and syncs on three machines (`random_operations_on_several_machines_settle_to_one_state`): 40 seeds by default; after a change to sync, run more with `MUISTIO_PROPERTY_SEEDS=2000 cargo test --release --lib random_operations`. A failure prints the seed and every step.
+
 For speed, `cargo test --release --test latency -- --ignored --nocapture` times the hooks on 1,000 generated memories. On a busy machine single runs vary a lot; to compare two builds, run them interleaved on the same store and take each prompt's fastest time.
 
 ## Tests guard rules

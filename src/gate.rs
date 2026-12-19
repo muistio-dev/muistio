@@ -252,7 +252,8 @@ pub fn edit_aliases(
 
 /// Merge memories into `keep`: each one's anchors and aliases (and its title,
 /// as an alias, when short enough) move to `keep`, it is retired with
-/// "merged into #keep", and `keep` records that it `supersedes` it. `keep`'s
+/// `merged into "<keep's title>"` (a title, not a number: the reason syncs
+/// to machines where the number names another memory), and `keep` records that it `supersedes` it. `keep`'s
 /// title and body are not changed. All or nothing.
 pub fn merge(store: &Store, keep: i64, others: &[i64]) -> Result<()> {
     ensure!(!others.is_empty(), "nothing to merge");
@@ -287,13 +288,20 @@ pub fn merge(store: &Store, keep: i64, others: &[i64]) -> Result<()> {
         tx.execute(
             "UPDATE memory SET status = 'retired', status_reason = ?2, \
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
-            params![id, format!("merged into #{keep}")],
+            params![id, merged_reason(&target.title)],
         )?;
     }
     aliases.truncate(MAX_ALIASES);
     store::set_aliases(&tx, keep, &aliases)?;
     tx.commit()?;
     Ok(())
+}
+
+/// Why a memory merged into one titled `title` was retired.
+pub fn merged_reason(title: &str) -> String {
+    let short: String = title.chars().take(80).collect();
+    let cut = if short.len() < title.len() { "…" } else { "" };
+    format!("merged into \"{short}{cut}\"")
 }
 
 /// Memories (any status) and suggestions whose stored text still holds a
