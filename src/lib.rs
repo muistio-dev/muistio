@@ -1,4 +1,4 @@
-//! Muistio: anchored, budgeted memory for Claude Code.
+//! Muistio: one memory for all your coding agents, with notes anchored to their sources.
 //!
 //! A memory is written only on purpose (an explicit `remember`, or a lesson the
 //! user approved), is anchored to the source it was learned from, and is

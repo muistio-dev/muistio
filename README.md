@@ -1,6 +1,6 @@
 # Muistio
 
-**Anchored, budgeted memory for Claude Code.** Notes that know when their source changed.
+**One memory for all your coding agents.** Claude Code, Codex, Gemini CLI and Cursor share the same notes, and each note knows when the code it describes has changed.
 
 *Muistio* is Finnish for a memo: a written note you come back to later.
 

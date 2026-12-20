@@ -8,7 +8,7 @@ use crate::model::Kind;
 #[command(
     name = "muistio",
     version,
-    about = "Anchored, budgeted memory for Claude Code"
+    about = "One memory for all your coding agents"
 )]
 pub struct Cli {
     /// Database file. Defaults to $MUISTIO_DB, then ~/.muistio/muistio.db.
