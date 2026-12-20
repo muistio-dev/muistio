@@ -148,12 +148,36 @@ fn unquoted(title: &str) -> String {
 fn title_polarity(title: &str) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut negated = BTreeSet::new();
     let mut stated = BTreeSet::new();
+    let mut before: BTreeSet<String> = BTreeSet::new();
     for clause in unquoted(title).split(CLAUSE_ENDS) {
-        let (n, s) = polarity(&words(clause));
+        let (mut n, s) = polarity(&words(clause));
+        // A contrast, not a refusal: "advisory locks, not a lock table" is
+        // about locks. A word stated in this clause or the one just before
+        // is set against something else, so the negation does not refuse
+        // it. ("Run at 03:30, not 02:00, because 02:00 collided" still
+        // refuses 02:00: it is stated only after.)
+        let near: BTreeSet<String> = before
+            .iter()
+            .chain(s.iter())
+            .map(|w| singular(w).to_string())
+            .collect();
+        n.retain(|w| !near.contains(singular(w)));
         negated.extend(n);
-        stated.extend(s);
+        stated.extend(s.iter().cloned());
+        if !s.is_empty() {
+            before = s;
+        }
     }
     (negated, stated)
+}
+
+/// A stem without a plural `s`, so `lock` and `locks` (cut to five
+/// characters, `locks`) are one word when a title is checked against itself.
+fn singular(w: &str) -> &str {
+    match w.strip_suffix('s') {
+        Some(base) if base.chars().count() >= 3 => base,
+        _ => w,
+    }
 }
 
 /// Numbered work items a title names: letters, a dash or underscore,
@@ -760,6 +784,18 @@ mod tests {
         );
         let (neg, stated) = title_polarity("Never squash, rebase instead");
         assert!(neg.contains("squas") && stated.contains("rebas"), "{neg:?}");
+    }
+
+    #[test]
+    fn a_word_the_title_also_states_is_contrasted_not_negated() {
+        let (neg, stated) =
+            title_polarity("Use Postgres advisory locks for migrations, not a lock table");
+        assert!(stated.contains("locks"), "{stated:?}");
+        assert!(!neg.contains("lock") && neg.contains("table"), "{neg:?}");
+        let (neg, _) = title_polarity("Cache responses, never cache errors");
+        assert!(!neg.contains("cache") && neg.contains("error"), "{neg:?}");
+        let (neg, _) = title_polarity("Never retry webhooks on our side");
+        assert!(neg.contains("retry"), "an outright refusal stays: {neg:?}");
     }
 
     #[test]

@@ -505,6 +505,31 @@ fn a_negation_does_not_reach_past_a_comma() {
 }
 
 #[test]
+fn a_title_that_contrasts_a_word_it_states_does_not_refuse_it() {
+    let store = Store::open_in_memory().unwrap();
+    filler(&store);
+    let a = note(
+        &store,
+        "Use Postgres advisory locks for migrations, not a lock table",
+        "Two deploys at once must not both migrate. Advisory locks release when the connection dies.",
+    );
+    let b = note(
+        &store,
+        "Migration lock timeout is 5 seconds",
+        "Long enough for a busy table, short enough that a stuck deploy fails fast.",
+    );
+    // A note that refuses locks outright still clashes with one that uses them.
+    let c = note(
+        &store,
+        "Never lock tables during migrations",
+        "Migrations must not hold a lock on a busy table.",
+    );
+    let (_, contra) = flagged(&store);
+    assert!(!contra.contains(&(a, b)), "{contra:?}");
+    assert!(contra.contains(&(b, c)), "{contra:?}");
+}
+
+#[test]
 fn notes_that_only_link_the_same_notes_are_not_alike() {
     let store = Store::open_in_memory().unwrap();
     filler(&store);
