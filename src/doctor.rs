@@ -24,8 +24,8 @@
 //! either memory's title or body changes.
 //!
 //! Only memories that can meet in one search are compared: the same project,
-//! or one of them global; two events are not compared. Retired memories are
-//! ignored.
+//! or one of them global. An event is not compared with anything: it is a
+//! moment, not a statement. Retired memories are ignored.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -364,10 +364,12 @@ fn title_clash(a: &Doc, b: &Doc) -> Vec<String> {
 }
 
 fn comparable(a: &Memory, b: &Memory) -> bool {
-    // Two events are two moments, alike or not: nothing to merge. (An
-    // import from claude-mem brings thousands, and paired them by the
-    // thousand.) An event beside a rule or fact it repeats is still shown.
-    !(a.kind == Kind::Event && b.kind == Kind::Event)
+    // An event is a moment, not a statement: nothing to merge and nothing
+    // to contradict. Two events paired by the thousand after an import
+    // from claude-mem, and an event beside the rule it records ("rule X
+    // saved") was listed as that rule's duplicate, dozens of times.
+    a.kind != Kind::Event
+        && b.kind != Kind::Event
         && (a.project.is_none() || b.project.is_none() || a.project == b.project)
 }
 
@@ -412,10 +414,10 @@ pub fn analyse(store: &Store, now: f64, days: f64) -> Result<Findings> {
         .collect();
 
     // Candidate pairs: share at least two words that are not everywhere.
-    // Events (an import brings thousands) are kept apart: two events are
-    // never a pair, and how common a word is counts only the other notes,
-    // so a pile of events neither costs a quadratic pass nor pushes a
-    // duplicate pair of rules past the cutoff.
+    // Events (an import brings thousands) are never in a pair, and the
+    // cutoff for a common word counts only the other notes, so a pile of
+    // events neither costs a pass over pairs nor pushes a duplicate pair
+    // of rules past the cutoff.
     let mut postings: HashMap<&str, (Vec<usize>, Vec<usize>)> = HashMap::new();
     for (i, d) in docs.iter().enumerate() {
         for w in &d.set {
@@ -427,10 +429,21 @@ pub fn analyse(store: &Store, now: f64, days: f64) -> Result<Findings> {
             }
         }
     }
-    let n = docs.len().max(1) as f64;
+    // How rare a word is, among the notes only: events are in no pair, so
+    // they weigh nothing either. Counted with them, thousands of imported
+    // events made every word rare alike, and long notes that had never
+    // been a pair became duplicates after a claude-mem import.
+    let n = docs
+        .iter()
+        .filter(|d| d.m.kind != Kind::Event)
+        .count()
+        .max(1) as f64;
     let idf: HashMap<&str, f64> = postings
         .iter()
-        .map(|(w, (a, b))| (*w, (n / (a.len() + b.len()) as f64).ln().max(0.0) + 0.01))
+        .map(|(w, (notes, _))| {
+            let df = notes.len().max(1) as f64;
+            (*w, (n / df).ln().max(0.0) + 0.01)
+        })
         .collect();
     // Each word as a number, each note as its sorted numbers and their
     // total weight, for [`weighted_jaccard_ids`].
@@ -458,15 +471,10 @@ pub fn analyse(store: &Store, now: f64, days: f64) -> Result<Findings> {
     let common = (notes / 10).clamp(20, 50);
     let mut shared: HashMap<(usize, usize), usize> = HashMap::new();
     let mut pair = |i: usize, j: usize| *shared.entry((i.min(j), i.max(j))).or_default() += 1;
-    for (notes, events) in postings.values().filter(|(l, _)| l.len() <= common) {
+    for (notes, _) in postings.values().filter(|(l, _)| l.len() <= common) {
         for (x, &i) in notes.iter().enumerate() {
             for &j in &notes[x + 1..] {
                 pair(i, j);
-            }
-            if events.len() <= common {
-                for &j in events {
-                    pair(i, j);
-                }
             }
         }
     }
@@ -477,16 +485,20 @@ pub fn analyse(store: &Store, now: f64, days: f64) -> Result<Findings> {
         .collect();
     // Memories anchored to the same file are always compared.
     let mut by_path: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (i, d) in docs.iter().enumerate() {
+    // Events are never in a pair (`comparable`), so they are left out
+    // here: many events anchored to one file would otherwise make this
+    // quadratic.
+    for (i, d) in docs
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.m.kind != Kind::Event)
+    {
         for a in &d.m.anchors {
             if let Some(p) = a.path.as_deref() {
                 by_path.entry(p).or_default().push(i);
             }
         }
     }
-    // Two events are never a pair (`comparable`), so they are not made
-    // into one here: many events anchored to one file would otherwise
-    // make this quadratic.
     for list in by_path.values() {
         for (x, &i) in list.iter().enumerate() {
             for &j in &list[x + 1..] {

@@ -216,7 +216,7 @@ fn doctor_stays_fast_on_a_big_store() {
 }
 
 #[test]
-fn two_events_are_never_a_duplicate_pair_but_an_event_and_a_fact_are() {
+fn an_event_is_never_in_a_pair_not_even_beside_the_note_it_records() {
     let store = Store::open_in_memory().unwrap();
     let write = |kind: Kind, title: &str| {
         let m = NewMemory {
@@ -236,14 +236,24 @@ fn two_events_are_never_a_duplicate_pair_but_an_event_and_a_fact_are() {
     let f = analyse(&store, julian_now(), 30.0).unwrap();
     assert!(f.duplicates.is_empty(), "{:?}", f.duplicates);
 
+    // A rule and the event that records it being written ("rule saved")
+    // say the same; the event is history, not a second rule.
     let fact = write(Kind::Fact, "Release checklist runs each Monday");
     let f = analyse(&store, julian_now(), 30.0).unwrap();
-    let pairs: BTreeSet<(i64, i64)> = f.duplicates.iter().map(|p| (p.a, p.b)).collect();
     assert!(
-        pairs.contains(&(first, fact)) || pairs.contains(&(second, fact)),
-        "{pairs:?}"
+        f.duplicates.is_empty() && f.contradictions.is_empty(),
+        "{f:?}"
     );
-    assert!(!pairs.contains(&(first, second)));
+
+    // Two notes saying it are still a pair.
+    let rule = write(Kind::Rule, "Release checklist runs every Monday");
+    let f = analyse(&store, julian_now(), 30.0).unwrap();
+    let pairs: BTreeSet<(i64, i64)> = f.duplicates.iter().map(|p| (p.a, p.b)).collect();
+    assert_eq!(
+        pairs,
+        [(fact, rule)].into_iter().collect(),
+        "{first} {second}"
+    );
 }
 
 #[test]
@@ -295,7 +305,7 @@ fn a_pile_of_events_does_not_hide_two_rules_that_say_the_same() {
 }
 
 #[test]
-fn many_events_on_one_file_stay_fast_and_still_meet_a_rule_there() {
+fn many_events_on_one_file_stay_fast_and_pair_with_nothing() {
     use muistio::model::{AnchorKind, AnchorState, NewAnchor};
     let store = Store::open_in_memory().unwrap();
     let anchor = |line: u32| NewAnchor {
@@ -348,12 +358,8 @@ fn many_events_on_one_file_stay_fast_and_still_meet_a_rule_there() {
         "doctor took {took:?} on 6,000 anchored events"
     );
     assert!(
-        f.duplicates.iter().all(|d| d.a == rule || d.b == rule),
-        "only pairs with the rule"
-    );
-    assert!(
-        !f.duplicates.is_empty(),
-        "the rule still meets the events that repeat it"
+        f.duplicates.is_empty() && f.contradictions.is_empty(),
+        "events beside rule #{rule} pair with nothing"
     );
 }
 
@@ -614,4 +620,58 @@ fn a_kept_pair_goes_with_a_deleted_memory() {
         .execute("DELETE FROM memory WHERE id = ?1", [b])
         .unwrap();
     assert!(store.kept_pairs().unwrap().is_empty());
+}
+
+#[test]
+fn events_change_nothing_doctor_says_about_notes() {
+    // Imported events once counted in how rare a word is: thousands of
+    // them made every word rare alike, so the few common words two long
+    // notes share outweighed the many words only one of them has, and
+    // notes that were no pair became duplicates after an import.
+    let store = Store::open_in_memory().unwrap();
+    filler(&store);
+    let common = [
+        "copper", "cobalt", "canyon", "cactus", "cinder", "cobble", "comet", "coral",
+    ];
+    let own = |tag: char, n: usize| -> Vec<String> {
+        (0..n)
+            .map(|k| {
+                format!(
+                    "zq{tag}{}{}",
+                    (b'a' + (k / 26) as u8) as char,
+                    (b'a' + (k % 26) as u8) as char
+                )
+            })
+            .collect()
+    };
+    // The common words are in a dozen notes.
+    for i in 0..12 {
+        let words: Vec<&str> = common.iter().copied().skip(i % 2).step_by(2).collect();
+        note(
+            &store,
+            &format!("Survey {i} of the old quarry"),
+            &words.join(" "),
+        );
+    }
+    let mut a: Vec<String> = common.iter().map(|w| w.to_string()).collect();
+    a.extend(own('a', 4));
+    let mut b: Vec<String> = common.iter().map(|w| w.to_string()).collect();
+    b.extend(own('b', 4));
+    let a = note(&store, "Kiln temperatures for the glaze", &a.join(" "));
+    let b = note(&store, "Mapping the river delta", &b.join(" "));
+    let before = flagged(&store);
+    assert!(!before.0.contains(&(a, b)), "not alike among notes");
+    for i in 0..3000 {
+        let m = NewMemory {
+            kind: Kind::Event,
+            title: format!("Session {i} closed"),
+            body: format!("Closed session number {i}"),
+            project: None,
+            anchors: Vec::new(),
+            source_key: None,
+            aliases: Vec::new(),
+        };
+        gate::write(&store, &m, Approval::Explicit).unwrap();
+    }
+    assert_eq!(flagged(&store), before);
 }
