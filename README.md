@@ -88,7 +88,7 @@ muistio install --dry-run  # show what would change first
 muistio doctor             # check the database and the setup
 ```
 
-From source, with Rust 1.88 or newer: `cargo install --git https://github.com/Ozdemir-Ates/muistio --locked`, then `muistio install`.
+From source, with Rust 1.88 or newer: `cargo install --git https://github.com/muistio-dev/muistio --locked`, then `muistio install`.
 
 `install` changes only Muistio's own entries in the agent's settings file and keeps everything else, in its order. The first time it changes a file, the file as it was is kept as `<file>.muistio-backup` (never overwritten later). Running it again (after an upgrade, say) updates the entries where they are and keeps what you added to them (a timeout, `NAME=value` settings before the program, an MCP server's `env`); an MCP server already registered through `claude` or `codex` is left alone, with the command to change it printed when it points at another program. If Claude Code's Muistio plugin is enabled, `install` changes nothing, as the plugin already wires everything. `muistio uninstall` removes the entries and the MCP registration; the database (`~/.muistio/muistio.db`) is kept.
 
