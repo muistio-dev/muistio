@@ -356,3 +356,178 @@ fn many_events_on_one_file_stay_fast_and_still_meet_a_rule_there() {
         "the rule still meets the events that repeat it"
     );
 }
+
+fn note(store: &Store, title: &str, body: &str) -> i64 {
+    let m = NewMemory {
+        kind: Kind::Fact,
+        title: title.into(),
+        body: body.into(),
+        project: None,
+        anchors: Vec::new(),
+        source_key: None,
+        aliases: Vec::new(),
+    };
+    gate::write(store, &m, Approval::Explicit).unwrap().id()
+}
+
+type Pairs = BTreeSet<(i64, i64)>;
+
+/// (duplicate pairs, contradiction pairs) by id.
+fn flagged(store: &Store) -> (Pairs, Pairs) {
+    let f = analyse(store, julian_now(), 30.0).unwrap();
+    (
+        f.duplicates.iter().map(|p| (p.a, p.b)).collect(),
+        f.contradictions.iter().map(|p| (p.a, p.b)).collect(),
+    )
+}
+
+const SHIPPED: &str = "Shipped to production: squash merge, rollback floor recorded, \
+     database snapshot taken before, pure code with no migration, web restart only. \
+     Verified: typecheck clean, lint clean, 2140 tests green, residual grep clean, \
+     staging build answered 307. Deploy waited for the owner's approval.";
+
+#[test]
+fn numbered_items_of_one_series_are_not_duplicates_but_a_note_saved_twice_is() {
+    let store = Store::open_in_memory().unwrap();
+    let a = note(
+        &store,
+        "QA-4 search filters localized — shipped 2026-03-02 @ 4c1e9aa",
+        &format!("Search filter labels moved to message keys. {SHIPPED}"),
+    );
+    let b = note(
+        &store,
+        "QA-5 report screens localized — shipped 2026-03-02 @ 7d20b3f",
+        &format!("Report screen headings moved to message keys. {SHIPPED}"),
+    );
+    // The same note saved again after a redeploy: only the hash changed.
+    let c = note(
+        &store,
+        "Nightly export job moved to the worker queue @ 4c1e9aa",
+        "The nightly export job now runs on the worker queue, not the web process.",
+    );
+    let d = note(
+        &store,
+        "Nightly export job moved to the worker queue @ 7d20b3f",
+        "The nightly export job now runs on the worker queue, not the web process.",
+    );
+    let (dups, contra) = flagged(&store);
+    assert!(
+        !dups.contains(&(a, b)) && !contra.contains(&(a, b)),
+        "{dups:?}"
+    );
+    assert!(
+        dups.contains(&(c, d)),
+        "a hash is not a series number: {dups:?}"
+    );
+}
+
+/// Unrelated notes, so words two notes share weigh what they would in a
+/// store of many notes.
+fn filler(store: &Store) {
+    for (t, b) in [
+        (
+            "Coffee beans are ordered on Mondays",
+            "The roaster delivers on Wednesday mornings.",
+        ),
+        (
+            "Office plants are watered weekly",
+            "The ficus needs less water in winter.",
+        ),
+        (
+            "Bike shed code changes each quarter",
+            "The facilities team posts the code.",
+        ),
+        (
+            "Printer toner sits in cabinet three",
+            "Order more when two cartridges remain.",
+        ),
+        (
+            "Parking permits renew in January",
+            "Renewal forms go to the front desk.",
+        ),
+        (
+            "Fire drill happens every spring",
+            "Meet at the car park by the gate.",
+        ),
+        (
+            "Holiday calendar lives on the wiki",
+            "Regional holidays are marked in green.",
+        ),
+        (
+            "Visitor badges are kept at reception",
+            "Return badges before leaving.",
+        ),
+    ] {
+        note(store, t, b);
+    }
+}
+
+#[test]
+fn a_rule_quoted_in_a_title_is_not_a_statement_that_clashes() {
+    let store = Store::open_in_memory().unwrap();
+    filler(&store);
+    let a = note(
+        &store,
+        "Indent source code with spaces, never tabs",
+        "Editors are set to four spaces.",
+    );
+    let b = note(
+        &store,
+        "New repositories drop the old \"indent source code with tabs\" rule",
+        "Templates were cleaned up last spring.",
+    );
+    let (_, contra) = flagged(&store);
+    assert!(!contra.contains(&(a, b)), "{contra:?}");
+}
+
+#[test]
+fn a_negation_does_not_reach_past_a_comma() {
+    let store = Store::open_in_memory().unwrap();
+    filler(&store);
+    let a = note(
+        &store,
+        "Fişte birim adı adet, kilo değil",
+        "Tartılı ürünlerde de birim adet yazılır.",
+    );
+    let b = note(
+        &store,
+        "Fişte birim adı adet olarak basılır",
+        "Kasa yazıcısı birim adını kısaltmaz.",
+    );
+    let (_, contra) = flagged(&store);
+    assert!(!contra.contains(&(a, b)), "{contra:?}");
+}
+
+#[test]
+fn notes_that_only_link_the_same_notes_are_not_alike() {
+    let store = Store::open_in_memory().unwrap();
+    filler(&store);
+    let links = "See [[release-calendar-weekly]], [[store-review-timings]], \
+                 [[mobile-signing-keystore]] and [[translation-freeze-window]].";
+    let a = note(
+        &store,
+        "Android builds ship on Fridays",
+        &format!("The phone build goes out Friday noon. {links}"),
+    );
+    let b = note(
+        &store,
+        "Invoices are archived yearly",
+        &format!("Paper invoices move to the archive box in March. {links}"),
+    );
+    let (dups, contra) = flagged(&store);
+    assert!(
+        !dups.contains(&(a, b)) && !contra.contains(&(a, b)),
+        "{dups:?}"
+    );
+}
+
+#[test]
+fn a_note_left_stale_on_an_older_version_is_still_a_duplicate() {
+    let store = Store::open_in_memory().unwrap();
+    filler(&store);
+    let body = "Each upgrade backs up the database file first, then migrates in one transaction.";
+    let a = note(&store, "Database schema is at v17 after the upgrade", body);
+    let b = note(&store, "Database schema is at v18 after the upgrade", body);
+    let (dups, _) = flagged(&store);
+    assert!(dups.contains(&(a, b)), "{dups:?}");
+}

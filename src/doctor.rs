@@ -93,8 +93,114 @@ pub fn words(text: &str) -> Vec<String> {
                 || NEGATIONS.contains(&w.as_str()))
                 && n <= 64
         })
-        .map(|w| w.chars().take(STEM).collect())
+        // A negation keeps its whole form: cut to the stem, `hicbir`,
+        // `koskaan`, `without`, `instead` and `cannot` were never seen.
+        .map(|w| {
+            if is_negation(&w) {
+                w
+            } else {
+                w.chars().take(STEM).collect()
+            }
+        })
         .collect()
+}
+
+/// Characters that end a clause in a title. A negation does not reach past
+/// one: in "kahve, çay değil" only çay is negated.
+const CLAUSE_ENDS: &[char] = &[
+    ',', ';', '(', ')', '[', ']', '{', '}', '—', '–', '|', '!', '?',
+];
+
+/// Quote pairs whose content a title mentions rather than states, as in
+/// "keeps the old \"tabs for indents\" setting".
+const QUOTES: &[(char, char)] = &[('"', '"'), ('“', '”'), ('„', '“'), ('«', '»'), ('`', '`')];
+
+/// The title without quoted spans: a quoted phrase is mentioned, so it
+/// neither states nor negates anything. An unclosed quote is kept as text.
+fn unquoted(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut rest = title;
+    'outer: while let Some((i, c)) = rest
+        .char_indices()
+        .find(|(_, c)| QUOTES.iter().any(|q| q.0 == *c))
+    {
+        for &(open, close) in QUOTES.iter().filter(|q| q.0 == c) {
+            let after = &rest[i + open.len_utf8()..];
+            if let Some(j) = after.find(close) {
+                out.push_str(&rest[..i]);
+                out.push(' ');
+                rest = &after[j + close.len_utf8()..];
+                continue 'outer;
+            }
+        }
+        out.push_str(&rest[..i + c.len_utf8()]);
+        rest = &rest[i + c.len_utf8()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Words a title negates and words it states, clause by clause, quoted
+/// spans left out.
+fn title_polarity(title: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut negated = BTreeSet::new();
+    let mut stated = BTreeSet::new();
+    for clause in unquoted(title).split(CLAUSE_ENDS) {
+        let (n, s) = polarity(&words(clause));
+        negated.extend(n);
+        stated.extend(s);
+    }
+    (negated, stated)
+}
+
+/// Numbered work items a title names: letters, a dash or underscore,
+/// then a number, as in `QA-6` or `OPS_59`, as (prefix, number), folded.
+/// A version (`v17`), a step (`S5`), a hash or `i18n` is not an item: two
+/// notes on v17 and v18 can be one note left stale.
+fn numbered(title: &str) -> BTreeSet<(String, String)> {
+    title
+        .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+        .filter_map(|t| {
+            let t = fold(t.trim_matches(|c: char| c == '-' || c == '_'));
+            let (prefix, number) = t.split_once(['-', '_'])?;
+            (prefix.chars().count() >= 2
+                && prefix.chars().all(char::is_alphabetic)
+                && !number.is_empty()
+                && number.chars().all(|c| c.is_ascii_digit()))
+            .then(|| (prefix.to_string(), number.to_string()))
+        })
+        .collect()
+}
+
+/// Two items of one series: the titles name the same kind of item with
+/// different numbers (QA-2 and QA-3) and neither names the other's. Text
+/// they share is the series' own wording, not one note written twice.
+fn siblings(a: &BTreeSet<(String, String)>, b: &BTreeSet<(String, String)>) -> bool {
+    a.is_disjoint(b)
+        && a.iter()
+            .any(|(p, n)| b.iter().any(|(q, m)| p == q && n != m))
+}
+
+/// Text for the word set: `[[name]]` links name another note, so two notes
+/// linking the same one do not look alike for it.
+fn without_links(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("[[") {
+        match rest[i + 2..].find("]]") {
+            Some(j) if !rest[i + 2..i + 2 + j].contains('\n') => {
+                out.push_str(&rest[..i]);
+                out.push(' ');
+                rest = &rest[i + 2 + j + 2..];
+            }
+            _ => {
+                out.push_str(&rest[..i + 2]);
+                rest = &rest[i + 2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn is_negation(w: &str) -> bool {
@@ -202,6 +308,7 @@ struct Doc {
     title: BTreeSet<String>,
     negated: BTreeSet<String>,
     stated: BTreeSet<String>,
+    items: BTreeSet<(String, String)>,
 }
 
 /// Words one title negates that the other states (not negated in both).
@@ -254,13 +361,13 @@ pub fn analyse(store: &Store, now: f64, days: f64) -> Result<Findings> {
     let docs: Vec<Doc> = memories
         .into_iter()
         .map(|m| {
-            let tw = words(&m.title);
-            let (negated, stated) = polarity(&tw);
+            let (negated, stated) = title_polarity(&m.title);
             Doc {
-                set: word_set(&words(&format!("{}\n{}", m.title, m.body))),
-                title: word_set(&tw),
+                set: word_set(&words(&without_links(&format!("{}\n{}", m.title, m.body)))),
+                title: word_set(&words(&m.title)),
                 negated,
                 stated,
+                items: numbered(&m.title),
                 m,
             }
         })
@@ -342,7 +449,8 @@ pub fn analyse(store: &Store, now: f64, days: f64) -> Result<Findings> {
         let tsim = jaccard(&a.title, &b.title);
         let (lo, hi) = if a.m.id < b.m.id { (a, b) } else { (b, a) };
         let clash = title_clash(a, b);
-        let similar = sim >= DUP_JACCARD || tsim >= DUP_TITLE_JACCARD;
+        let similar =
+            (sim >= DUP_JACCARD || tsim >= DUP_TITLE_JACCARD) && !siblings(&a.items, &b.items);
         if clash.is_empty() || sim >= CLASH_DUP_JACCARD {
             if similar {
                 let mut reason = format!(
@@ -495,6 +603,74 @@ mod tests {
         let (neg, stated) = polarity(&words("Geçici çözüm yok; kök neden düzeltilir"));
         assert!(neg.contains("gecic") && neg.contains("cozum"), "{neg:?}");
         assert!(stated.contains("duzel"), "{stated:?}");
+    }
+
+    #[test]
+    fn long_negations_are_not_cut_to_the_stem() {
+        for (text, word) in [
+            ("Hiçbir kahve tatlı olmaz", "kahve"),
+            ("Ei koskaan käsin kirjattu", "kasin"),
+            ("Deploy without staging", "stagi"),
+        ] {
+            let (neg, _) = polarity(&words(text));
+            assert!(neg.contains(word), "{text}: {neg:?}");
+        }
+    }
+
+    #[test]
+    fn a_negation_stops_at_the_end_of_its_clause() {
+        let (neg, stated) = title_polarity("Menüde adı kahve, çay değil");
+        assert!(neg.contains("cay"), "{neg:?}");
+        assert!(
+            stated.contains("kahve") && !neg.contains("kahve"),
+            "{neg:?}"
+        );
+        let (neg, stated) = title_polarity("Never squash, rebase instead");
+        assert!(neg.contains("squas") && stated.contains("rebas"), "{neg:?}");
+    }
+
+    #[test]
+    fn quoted_text_in_a_title_is_mentioned_not_stated() {
+        assert_eq!(
+            unquoted("replaces the \"tabs, never spaces\" rule"),
+            "replaces the   rule"
+        );
+        assert_eq!(
+            unquoted("a “quoted” `code` «x» word")
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            ["a", "word"]
+        );
+        assert_eq!(unquoted("an \"unclosed quote"), "an \"unclosed quote");
+        let (neg, stated) = title_polarity("Use spaces; replaces the old \"never spaces\" rule");
+        assert!(neg.is_empty() && stated.contains("space"), "{neg:?}");
+    }
+
+    #[test]
+    fn numbered_items_are_prefix_and_number() {
+        let items = numbered("QA-6 i18n done, OPS_59 S5 next @ 4c1e9aa v17 x-1");
+        let want: BTreeSet<(String, String)> = [("qa", "6"), ("ops", "59")]
+            .iter()
+            .map(|(p, n)| (p.to_string(), n.to_string()))
+            .collect();
+        assert_eq!(items, want);
+        assert!(siblings(&numbered("QA-2 export"), &numbered("QA-3 export")));
+        assert!(!siblings(
+            &numbered("QA-2 export"),
+            &numbered("QA-2 export again")
+        ));
+        assert!(!siblings(
+            &numbered("QA-2 export"),
+            &numbered("OPS-3 export")
+        ));
+        assert!(!siblings(&numbered("@ 4c1e9aa"), &numbered("@ 7d20b3f")));
+        assert!(!siblings(&numbered("schema v17"), &numbered("schema v18")));
+    }
+
+    #[test]
+    fn links_are_left_out_of_the_word_set() {
+        assert_eq!(without_links("see [[a-note]] and [[b]]."), "see   and  .");
+        assert_eq!(without_links("open [[ only"), "open [[ only");
     }
 
     #[test]
