@@ -346,6 +346,16 @@ pub enum Command {
         #[arg(required = true, num_args = 1..)]
         others: Vec<i64>,
     },
+    /// Mark a pair `doctor` lists as checked: both memories stay, and
+    /// doctor stops listing the pair until either one is edited. Local to
+    /// this database (sync does not carry it).
+    KeepBoth {
+        a: i64,
+        b: i64,
+        /// List the pair again.
+        #[arg(long)]
+        undo: bool,
+    },
     /// Retire memories (kept, never injected again).
     Retire {
         #[arg(required = true, num_args = 1..)]

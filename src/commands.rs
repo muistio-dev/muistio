@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::anchor;
 use crate::cli::{Cli, Command, ScopeArgs};
@@ -376,7 +376,8 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<ExitCode> {
             }
             writeln!(
                 out,
-                "\ncontradiction candidates: {} (check by hand; nothing is resolved automatically)",
+                "\ncontradiction candidates: {} (check by hand; nothing is resolved automatically; \
+                 `muistio keep-both <a> <b>` once checked)",
                 f.contradictions.len()
             )?;
             for p in &f.contradictions[..show(f.contradictions.len())] {
@@ -397,6 +398,28 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<ExitCode> {
             )?;
             for c in &f.retire[..show(f.retire.len())] {
                 writeln!(out, "  #{}  {}: {}", c.id, c.reason, title(c.id)?)?;
+            }
+            if f.kept > 0 {
+                writeln!(
+                    out,
+                    "\nchecked and kept as two: {} pair(s) not listed{}",
+                    f.kept,
+                    if all {
+                        ""
+                    } else {
+                        " (`--all` lists every kept pair)"
+                    }
+                )?;
+            }
+            if all {
+                for (a, b, _, at) in store.kept_pairs()? {
+                    writeln!(
+                        out,
+                        "  #{a} & #{b}  kept {}  (undo: `muistio keep-both {a} {b} --undo`)",
+                        at.get(..10).unwrap_or(&at)
+                    )?;
+                    writeln!(out, "      #{a}: {}\n      #{b}: {}", title(a)?, title(b)?)?;
+                }
             }
             Ok(if report.fts5 {
                 ExitCode::SUCCESS
@@ -783,6 +806,26 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<ExitCode> {
             gate::merge(&store, keep, &others)?;
             let list: Vec<String> = others.iter().map(|id| format!("#{id}")).collect();
             writeln!(out, "merged {} into #{keep}", list.join(" "))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::KeepBoth { a, b, undo } => {
+            let store = Store::open(&db_path)?;
+            ensure!(a != b, "#{a} and #{b} are one memory");
+            if undo {
+                if !store.unkeep_pair(a, b)? {
+                    bail!("#{a} and #{b} were not kept as a pair");
+                }
+                writeln!(out, "#{a} and #{b} are listed by doctor again")?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            let ma = store.get(a)?.with_context(|| format!("no memory #{a}"))?;
+            let mb = store.get(b)?.with_context(|| format!("no memory #{b}"))?;
+            store.keep_pair(a, b, &crate::doctor::fingerprint(&ma, &mb))?;
+            writeln!(
+                out,
+                "kept #{a} and #{b} as two; doctor lists them again if either is edited \
+                 (undo: `muistio keep-both {a} {b} --undo`)"
+            )?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Retire { ids, reason } => {

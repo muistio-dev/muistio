@@ -362,6 +362,21 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE suggestion ADD COLUMN source_key TEXT;
     "#,
+    // v18: a pair doctor listed that someone checked and kept as two
+    // memories (`muistio keep-both`). `fingerprint` is a hash of both
+    // memories' titles and bodies at that moment: an edit of either brings
+    // the pair back, since what was checked is no longer what is there.
+    // Local to this store; sync does not carry it.
+    r#"
+    CREATE TABLE doctor_kept (
+        a           INTEGER NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+        b           INTEGER NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+        fingerprint TEXT NOT NULL,
+        kept_at     TEXT NOT NULL,
+        PRIMARY KEY (a, b),
+        CHECK (a < b)
+    );
+    "#,
 ];
 
 /// Sessions whose last injection is older than this many days are folded
@@ -853,6 +868,42 @@ impl Store {
             params![id, reason.unwrap_or("forgotten")],
         )?;
         Ok(n == 1)
+    }
+
+    /// Record that the pair `a`, `b` was checked and both stay (see
+    /// `doctor_kept`). `fingerprint` is [`crate::doctor::fingerprint`] of
+    /// the pair as it is now; keeping it again refreshes it.
+    pub fn keep_pair(&self, a: i64, b: i64, fingerprint: &str) -> Result<()> {
+        let (a, b) = (a.min(b), a.max(b));
+        self.conn.execute(
+            &format!(
+                "INSERT INTO doctor_kept (a, b, fingerprint, kept_at) VALUES (?1, ?2, ?3, {NOW_SQL}) \
+                 ON CONFLICT (a, b) DO UPDATE SET fingerprint = excluded.fingerprint, \
+                 kept_at = excluded.kept_at"
+            ),
+            params![a, b, fingerprint],
+        )?;
+        Ok(())
+    }
+
+    /// Undo [`Store::keep_pair`]. Returns false if the pair was not kept.
+    pub fn unkeep_pair(&self, a: i64, b: i64) -> Result<bool> {
+        let n = self.conn.execute(
+            "DELETE FROM doctor_kept WHERE a = ?1 AND b = ?2",
+            params![a.min(b), a.max(b)],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Every kept pair: (a, b, fingerprint, kept_at), with a < b.
+    pub fn kept_pairs(&self) -> Result<Vec<(i64, i64, String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT a, b, fingerprint, kept_at FROM doctor_kept ORDER BY a, b")?;
+        let out = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(out)
     }
 
     /// Links from `id`: (relation, other id), ordered.

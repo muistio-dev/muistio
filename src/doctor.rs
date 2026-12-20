@@ -12,13 +12,16 @@
 //!   overlapping lines of one file). Titles only, because bodies are full of
 //!   examples and code (`ROUTE_NOT_FOUND`) that read as negations. A cheap
 //!   lexical signal: it only flags, and a human decides (`muistio retire`,
-//!   `muistio merge`, or keep both).
+//!   `muistio merge`, or `muistio keep-both`).
 //! * **Near-duplicates**: no title clash, and whole-text Jaccard at least
 //!   [`DUP_JACCARD`] or title Jaccard at least [`DUP_TITLE_JACCARD`]. Fix
 //!   with `muistio merge <keep> <other>`.
 //! * **Retirement candidates**: a memory whose anchored source is missing,
 //!   or that has been suspect for more than `days` and was not injected in
 //!   that time.
+//!
+//! A pair kept with `muistio keep-both` is left out (and counted) until
+//! either memory's title or body changes.
 //!
 //! Only memories that can meet in one search are compared: the same project,
 //! or one of them global; two events are not compared. Retired memories are
@@ -300,6 +303,19 @@ pub struct Findings {
     pub duplicates: Vec<Pair>,
     pub contradictions: Vec<Pair>,
     pub retire: Vec<Candidate>,
+    /// Pairs left out because someone checked them and kept both
+    /// (`muistio keep-both`), and neither changed since.
+    pub kept: usize,
+}
+
+/// What `keep-both` records of a pair: a hash of both memories' titles
+/// and bodies, the lower id first. A pair kept is listed again once this
+/// changes.
+pub fn fingerprint(a: &Memory, b: &Memory) -> String {
+    let (lo, hi) = if a.id < b.id { (a, b) } else { (b, a) };
+    crate::sync::hash_hex(
+        format!("{}\0{}\0{}\0{}", lo.title, lo.body, hi.title, hi.body).as_bytes(),
+    )
 }
 
 struct Doc {
@@ -439,6 +455,11 @@ pub fn analyse(store: &Store, now: f64, days: f64) -> Result<Findings> {
         }
     }
 
+    let kept: HashMap<(i64, i64), (String, String)> = store
+        .kept_pairs()?
+        .into_iter()
+        .map(|(a, b, fp, at)| ((a, b), (fp, at)))
+        .collect();
     let mut f = Findings::default();
     for (i, j) in pairs {
         let (a, b) = (&docs[i], &docs[j]);
@@ -448,11 +469,25 @@ pub fn analyse(store: &Store, now: f64, days: f64) -> Result<Findings> {
         let sim = weighted_jaccard(&a.set, &b.set, &idf);
         let tsim = jaccard(&a.title, &b.title);
         let (lo, hi) = if a.m.id < b.m.id { (a, b) } else { (b, a) };
+        // Checked and kept: left out while both read as they did then.
+        let (hidden, rekept) = match kept.get(&(lo.m.id, hi.m.id)) {
+            Some((fp, _)) if *fp == fingerprint(&lo.m, &hi.m) => (true, None),
+            Some((_, at)) => (
+                false,
+                Some(format!(
+                    "; kept as two on {}, changed since",
+                    at.get(..10).unwrap_or(at)
+                )),
+            ),
+            None => (false, None),
+        };
         let clash = title_clash(a, b);
         let similar =
             (sim >= DUP_JACCARD || tsim >= DUP_TITLE_JACCARD) && !siblings(&a.items, &b.items);
         if clash.is_empty() || sim >= CLASH_DUP_JACCARD {
-            if similar {
+            if similar && hidden {
+                f.kept += 1;
+            } else if similar {
                 let mut reason = format!(
                     "{:.0}% of weighted words, {:.0}% of title words shared",
                     sim * 100.0,
@@ -464,6 +499,7 @@ pub fn analyse(store: &Store, now: f64, days: f64) -> Result<Findings> {
                         clash.join(", ")
                     ));
                 }
+                reason.push_str(rekept.as_deref().unwrap_or(""));
                 f.duplicates.push(Pair {
                     a: lo.m.id,
                     b: hi.m.id,
@@ -477,6 +513,10 @@ pub fn analyse(store: &Store, now: f64, days: f64) -> Result<Findings> {
         if sim.max(tsim) < TOPIC_JACCARD && anchor.is_none() {
             continue;
         }
+        if hidden {
+            f.kept += 1;
+            continue;
+        }
         let mut reason = format!(
             "{:.0}% of weighted words shared; one title negates what the other states: {}",
             sim * 100.0,
@@ -485,6 +525,7 @@ pub fn analyse(store: &Store, now: f64, days: f64) -> Result<Findings> {
         if let Some(t) = anchor {
             reason.push_str(&format!("; both anchored to {t}"));
         }
+        reason.push_str(rekept.as_deref().unwrap_or(""));
         f.contradictions.push(Pair {
             a: lo.m.id,
             b: hi.m.id,

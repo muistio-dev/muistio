@@ -531,3 +531,87 @@ fn a_note_left_stale_on_an_older_version_is_still_a_duplicate() {
     let (dups, _) = flagged(&store);
     assert!(dups.contains(&(a, b)), "{dups:?}");
 }
+
+#[test]
+fn a_pair_kept_as_two_stays_hidden_until_either_is_edited() {
+    let store = Store::open_in_memory().unwrap();
+    filler(&store);
+    let a = note(
+        &store,
+        "Invoice totals are printed net",
+        "Customers see the sum before tax on the invoice.",
+    );
+    let b = note(
+        &store,
+        "Invoice totals are never printed net",
+        "Customers see the sum with tax included.",
+    );
+    // Listed as a contradiction or, sharing this much, as a duplicate
+    // with a note on the negation: either way, listed.
+    let listed = |store: &Store| {
+        let (dups, contra) = flagged(store);
+        dups.contains(&(a, b)) || contra.contains(&(a, b))
+    };
+    assert!(listed(&store), "the pair is listed first");
+
+    let fp = |store: &Store| {
+        muistio::doctor::fingerprint(
+            &store.get(a).unwrap().unwrap(),
+            &store.get(b).unwrap().unwrap(),
+        )
+    };
+    // Kept in either order: one pair.
+    store.keep_pair(b, a, &fp(&store)).unwrap();
+    assert!(!listed(&store));
+    assert_eq!(analyse(&store, julian_now(), 30.0).unwrap().kept, 1);
+
+    // What was checked is no longer there: listed again, with a note.
+    store
+        .connection()
+        .execute(
+            "UPDATE memory SET body = 'The gross sum is printed alone.' WHERE id = ?1",
+            [b],
+        )
+        .unwrap();
+    let f = analyse(&store, julian_now(), 30.0).unwrap();
+    let p = f
+        .contradictions
+        .iter()
+        .chain(&f.duplicates)
+        .find(|p| (p.a, p.b) == (a, b))
+        .expect("an edit brings the pair back");
+    assert!(p.reason.contains("changed since"), "{}", p.reason);
+    assert_eq!(f.kept, 0);
+
+    // Kept again, then undone.
+    store.keep_pair(a, b, &fp(&store)).unwrap();
+    assert_eq!(analyse(&store, julian_now(), 30.0).unwrap().kept, 1);
+    assert!(store.unkeep_pair(b, a).unwrap());
+    assert!(!store.unkeep_pair(a, b).unwrap());
+    assert!(listed(&store));
+}
+
+#[test]
+fn a_kept_pair_goes_with_a_deleted_memory() {
+    let store = Store::open_in_memory().unwrap();
+    let a = note(
+        &store,
+        "Tea is brewed for four minutes",
+        "Green tea for two.",
+    );
+    let b = note(
+        &store,
+        "Tea is never brewed for four minutes",
+        "It turns bitter.",
+    );
+    let fp = muistio::doctor::fingerprint(
+        &store.get(a).unwrap().unwrap(),
+        &store.get(b).unwrap().unwrap(),
+    );
+    store.keep_pair(a, b, &fp).unwrap();
+    store
+        .connection()
+        .execute("DELETE FROM memory WHERE id = ?1", [b])
+        .unwrap();
+    assert!(store.kept_pairs().unwrap().is_empty());
+}
