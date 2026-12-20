@@ -276,6 +276,28 @@ pub fn weighted_jaccard(
     if union > 0.0 { shared / union } else { 0.0 }
 }
 
+/// [`weighted_jaccard`] on word ids: `a` and `b` sorted, `weight` by id,
+/// `total_a` and `total_b` the weight of each whole set. A merge of two
+/// integer lists instead of hashing every word of both notes for every
+/// pair: on a few hundred notes with long bodies, hashing made doctor take
+/// seconds.
+fn weighted_jaccard_ids(a: &[u32], b: &[u32], weight: &[f64], total_a: f64, total_b: f64) -> f64 {
+    let (mut i, mut j, mut shared) = (0, 0, 0.0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                shared += weight[a[i] as usize];
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    let union = total_a + total_b - shared;
+    if union > 0.0 { shared / union } else { 0.0 }
+}
+
 pub fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
     if a.is_empty() && b.is_empty() {
         return 0.0;
@@ -410,6 +432,26 @@ pub fn analyse(store: &Store, now: f64, days: f64) -> Result<Findings> {
         .iter()
         .map(|(w, (a, b))| (*w, (n / (a.len() + b.len()) as f64).ln().max(0.0) + 0.01))
         .collect();
+    // Each word as a number, each note as its sorted numbers and their
+    // total weight, for [`weighted_jaccard_ids`].
+    let mut id_of: HashMap<&str, u32> = HashMap::with_capacity(idf.len());
+    let mut weight: Vec<f64> = Vec::with_capacity(idf.len());
+    for (w, x) in &idf {
+        id_of.insert(w, weight.len() as u32);
+        weight.push(*x);
+    }
+    let ids: Vec<Vec<u32>> = docs
+        .iter()
+        .map(|d| {
+            let mut v: Vec<u32> = d.set.iter().map(|w| id_of[w.as_str()]).collect();
+            v.sort_unstable();
+            v
+        })
+        .collect();
+    let totals: Vec<f64> = ids
+        .iter()
+        .map(|v| v.iter().map(|&i| weight[i as usize]).sum())
+        .collect();
     // Words in more than this many notes say little about duplication, and
     // would make the pair count quadratic on big stores.
     let notes = docs.iter().filter(|d| d.m.kind != Kind::Event).count();
@@ -466,7 +508,7 @@ pub fn analyse(store: &Store, now: f64, days: f64) -> Result<Findings> {
         if !comparable(&a.m, &b.m) {
             continue;
         }
-        let sim = weighted_jaccard(&a.set, &b.set, &idf);
+        let sim = weighted_jaccard_ids(&ids[i], &ids[j], &weight, totals[i], totals[j]);
         let tsim = jaccard(&a.title, &b.title);
         let (lo, hi) = if a.m.id < b.m.id { (a, b) } else { (b, a) };
         // Checked and kept: left out while both read as they did then.
@@ -615,6 +657,44 @@ mod tests {
 
     fn set(t: &str) -> BTreeSet<String> {
         word_set(&words(t))
+    }
+
+    #[test]
+    fn word_ids_give_the_same_similarity_as_words() {
+        let texts = [
+            "Backups run nightly at two, to the offsite bucket",
+            "Nightly backups go to the offsite bucket at three now",
+            "Invoices print the net sum and the tax beside it",
+            "",
+        ];
+        let sets: Vec<BTreeSet<String>> = texts.iter().map(|t| set(t)).collect();
+        let mut idf: HashMap<&str, f64> = HashMap::new();
+        for (k, w) in sets.iter().flatten().enumerate() {
+            idf.insert(w.as_str(), 0.01 + (k % 7) as f64 * 0.3);
+        }
+        let mut id_of: HashMap<&str, u32> = HashMap::new();
+        let mut weight = Vec::new();
+        for (w, x) in &idf {
+            id_of.insert(w, weight.len() as u32);
+            weight.push(*x);
+        }
+        let ids: Vec<Vec<u32>> = sets
+            .iter()
+            .map(|s| {
+                let mut v: Vec<u32> = s.iter().map(|w| id_of[w.as_str()]).collect();
+                v.sort_unstable();
+                v
+            })
+            .collect();
+        let total = |v: &Vec<u32>| v.iter().map(|&i| weight[i as usize]).sum::<f64>();
+        for a in 0..sets.len() {
+            for b in 0..sets.len() {
+                let slow = weighted_jaccard(&sets[a], &sets[b], &idf);
+                let fast =
+                    weighted_jaccard_ids(&ids[a], &ids[b], &weight, total(&ids[a]), total(&ids[b]));
+                assert!((slow - fast).abs() < 1e-9, "{a} {b}: {slow} vs {fast}");
+            }
+        }
     }
 
     #[test]
