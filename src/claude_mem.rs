@@ -1220,4 +1220,128 @@ mod tests {
             [("Keep the ledger in Postgres".to_string(), Kind::Decision)]
         );
     }
+
+    #[test]
+    fn an_event_imported_elsewhere_does_not_approve_a_suggestion_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("cm.db");
+        newer_claude_mem(
+            &src,
+            &[(
+                1,
+                "s",
+                "decision",
+                "Keep the ledger in Postgres",
+                &long("keep"),
+            )],
+        );
+        let (a, c) = (
+            Store::open_in_memory().unwrap(),
+            Store::open_in_memory().unwrap(),
+        );
+        import(&a, &src, &types(), Kind::Event, 0, 1, false).unwrap();
+        import(&c, &src, &types(), Kind::Event, 0, 0, false).unwrap();
+        let folder = dir.path().join("sync");
+        for _ in 0..2 {
+            for s in [&a, &c] {
+                crate::sync::sync(s, &folder).unwrap();
+            }
+        }
+        let pending = a
+            .suggestions(crate::model::SuggestionStatus::Pending)
+            .unwrap();
+        assert_eq!(pending.len(), 1, "nobody approved it");
+        // Approving it turns the synced event into the decision.
+        gate::approve(&a, pending[0].id, gate::ApproveEdits::default()).unwrap();
+        assert_eq!(
+            titles(&a),
+            [("Keep the ledger in Postgres".to_string(), Kind::Decision)]
+        );
+    }
+
+    #[test]
+    fn the_key_of_an_observation_is_pinned() {
+        // A change of the key is a change of every imported memory's uid:
+        // it needs a migration, never an edit here. The row id, claude-mem's
+        // content hash and its sync columns are not part of it.
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("cm.db");
+        newer_claude_mem(
+            &src,
+            &[(77, "s", "decision", "Pin the toolchain", "Builds drifted.")],
+        );
+        let keys = |src: &Path| -> Vec<String> {
+            read(src, &types(), 0)
+                .unwrap()
+                .into_iter()
+                .map(|o| o.key)
+                .collect()
+        };
+        let pinned = keys(&src);
+        assert_eq!(pinned, [PINNED_KEY]);
+        let other = dir.path().join("other.db");
+        newer_claude_mem(
+            &other,
+            &[(1, "t", "decision", "Pin the toolchain", "Builds drifted.")],
+        );
+        assert_eq!(
+            keys(&other),
+            pinned,
+            "row id and session are not part of the key"
+        );
+    }
+
+    const PINNED_KEY: &str = "claude-mem:24cc08c599b488fa66317a4595e9cb63";
+
+    #[test]
+    fn an_observation_edited_in_claude_mem_comes_in_as_new_and_the_old_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("cm.db");
+        newer_claude_mem(
+            &src,
+            &[(
+                1,
+                "s",
+                "decision",
+                "Keep the ledger in Postgres",
+                &long("keep"),
+            )],
+        );
+        let store = Store::open_in_memory().unwrap();
+        import(&store, &src, &types(), Kind::Event, 0, 1, false).unwrap();
+        let s = store
+            .suggestions(crate::model::SuggestionStatus::Pending)
+            .unwrap()
+            .remove(0);
+        let id = gate::approve(
+            &store,
+            s.id,
+            gate::ApproveEdits {
+                title: Some("Ledger lives in Postgres".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let before = store.get(id).unwrap().unwrap();
+        // claude-mem's cloud sync rewrites the narrative.
+        Connection::open(&src)
+            .unwrap()
+            .execute(
+                "UPDATE observations SET narrative = 'Rewritten by sync.' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        let r = import(&store, &src, &types(), Kind::Event, 0, 1, false).unwrap();
+        assert_eq!((r.created, r.queued), (1, 0));
+        let after = store.get(id).unwrap().unwrap();
+        assert_eq!(
+            (&after.title, &after.body, &after.source_key, after.kind),
+            (
+                &before.title,
+                &before.body,
+                &before.source_key,
+                Kind::Decision
+            )
+        );
+    }
 }

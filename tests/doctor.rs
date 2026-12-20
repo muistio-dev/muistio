@@ -293,3 +293,66 @@ fn a_pile_of_events_does_not_hide_two_rules_that_say_the_same() {
         f.duplicates
     );
 }
+
+#[test]
+fn many_events_on_one_file_stay_fast_and_still_meet_a_rule_there() {
+    use muistio::model::{AnchorKind, AnchorState, NewAnchor};
+    let store = Store::open_in_memory().unwrap();
+    let anchor = |line: u32| NewAnchor {
+        kind: AnchorKind::FileSpan,
+        target: format!("src/ledger.rs:{line}"),
+        path: Some("src/ledger.rs".into()),
+        line_start: Some(line),
+        line_end: Some(line + 5),
+        fingerprint: String::new(),
+        file_size: None,
+        file_mtime: None,
+        state: AnchorState::Ok,
+        reason: None,
+    };
+    let note = |kind: Kind, title: String, body: &str, line: u32| NewMemory {
+        kind,
+        title,
+        body: body.into(),
+        project: None,
+        anchors: vec![anchor(line)],
+        source_key: None,
+        aliases: Vec::new(),
+    };
+    let rule = gate::write(
+        &store,
+        &note(
+            Kind::Rule,
+            "Ledger totals are rounded once".into(),
+            "Round ledger totals once at the end",
+            1,
+        ),
+        Approval::Explicit,
+    )
+    .unwrap()
+    .id();
+    for i in 0..6000u32 {
+        let e = note(
+            Kind::Event,
+            format!("Session {i} touched the ledger"),
+            "Round ledger totals once at the end",
+            1,
+        );
+        gate::write(&store, &e, Approval::Explicit).unwrap();
+    }
+    let start = std::time::Instant::now();
+    let f = analyse(&store, julian_now(), 30.0).unwrap();
+    let took = start.elapsed();
+    assert!(
+        took.as_secs() < 10,
+        "doctor took {took:?} on 6,000 anchored events"
+    );
+    assert!(
+        f.duplicates.iter().all(|d| d.a == rule || d.b == rule),
+        "only pairs with the rule"
+    );
+    assert!(
+        !f.duplicates.is_empty(),
+        "the rule still meets the events that repeat it"
+    );
+}

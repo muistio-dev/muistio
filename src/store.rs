@@ -984,6 +984,19 @@ impl Store {
         Ok(())
     }
 
+    /// The project of the memory with this source key: `None` when there
+    /// is no such memory, `Some(None)` when it is global.
+    pub fn project_by_source(&self, source_key: &str) -> Result<Option<Option<String>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT project FROM memory WHERE source_key = ?1",
+                [source_key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// Whether a memory (of any status) has this source key.
     pub fn has_source(&self, source_key: &str) -> Result<bool> {
         Ok(self
@@ -1312,7 +1325,9 @@ impl Store {
 
     /// Close pending suggestions whose record was decided elsewhere (sync
     /// brought a memory with its key, or its key's deletion): approved or
-    /// rejected as there. Returns how many.
+    /// rejected as there. An event with the key is only an import (no one
+    /// approved it): the suggestion waits, and approving it makes the event
+    /// the decision. Returns how many.
     pub fn settle_suggestions(&self) -> Result<usize> {
         let pending: Vec<(i64, String)> = self
             .conn
@@ -1328,7 +1343,8 @@ impl Store {
                 &format!(
                     "UPDATE suggestion SET status = 'approved', decided_at = {NOW_SQL}, \
                      memory_id = (SELECT id FROM memory WHERE source_key = ?2) \
-                     WHERE id = ?1 AND EXISTS (SELECT 1 FROM memory WHERE source_key = ?2)"
+                     WHERE id = ?1 AND EXISTS \
+                     (SELECT 1 FROM memory WHERE source_key = ?2 AND kind != 'event')"
                 ),
                 params![id, key],
             )?;

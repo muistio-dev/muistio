@@ -319,10 +319,13 @@ pub fn analyse(store: &Store, now: f64, days: f64) -> Result<Findings> {
             }
         }
     }
+    // Two events are never a pair (`comparable`), so they are not made
+    // into one here: many events anchored to one file would otherwise
+    // make this quadratic.
     for list in by_path.values() {
         for (x, &i) in list.iter().enumerate() {
             for &j in &list[x + 1..] {
-                if i != j {
+                if i != j && comparable(&docs[i].m, &docs[j].m) {
                     pairs.insert((i.min(j), i.max(j)));
                 }
             }
