@@ -334,6 +334,24 @@ pub fn import_dir(
     project: Option<&str>,
     dry_run: bool,
 ) -> Result<ImportReport> {
+    import_dir_except(store, dir, project, dry_run, &BTreeSet::new())
+}
+
+/// Why a note is left out when another memory folder has one by its name.
+pub const NAME_IN_TWO_FOLDERS: &str =
+    "another memory folder has a note by this name; rename one of them";
+
+/// [`import_dir`], leaving out the notes named in `shared`: notes whose
+/// name another folder imported in the same run also has. Their key is
+/// their file name, so one would overwrite the other on every run; both
+/// are left as they are and reported instead.
+pub fn import_dir_except(
+    store: &Store,
+    dir: &Path,
+    project: Option<&str>,
+    dry_run: bool,
+    shared: &BTreeSet<String>,
+) -> Result<ImportReport> {
     let mut report = ImportReport {
         dry_run,
         ..ImportReport::default()
@@ -346,6 +364,15 @@ pub fn import_dir(
         .filter(|n| n.ends_with(".md") && n != "MEMORY.md")
         .collect();
     report.note_files = files.len();
+    files.retain(|f| {
+        let keep = !shared.contains(f);
+        if !keep {
+            report
+                .skipped
+                .push((f.clone(), NAME_IN_TWO_FOLDERS.to_string()));
+        }
+        keep
+    });
 
     let index = std::fs::read_to_string(dir.join("MEMORY.md")).unwrap_or_default();
     let linked = index_targets(&index);
@@ -429,6 +456,19 @@ pub fn import_dir(
                 let stamp = crate::paths::utc_stamp(d.as_secs());
                 format!("{}.{:03}Z", &stamp[..19], d.subsec_millis())
             });
+        // The same name imported earlier for another project (an `import`
+        // of another folder): overwriting it would take that note away. A
+        // global one (from `migrate`, or an import without a project) may
+        // be given a project: that is the same folder imported again.
+        if let Some(Some(theirs)) = store.project_by_source(&key)?
+            && Some(theirs.as_str()) != project
+        {
+            report.skipped.push((
+                file.clone(),
+                format!("a note by this name was imported for {theirs}; rename one of them"),
+            ));
+            continue;
+        }
         let mut known = store.source_hash(&key)?;
         if known.as_deref() == Some(crate::store::SYNCED)
             && let Some(stamp) = store.stamp_by_source(&key)?
@@ -893,5 +933,56 @@ mod tests {
             .map(|(_, k)| &k[SOURCE_PREFIX.len()..])
             .collect();
         assert_eq!(order, vec!["c.md", "a.md", "b.md", "d.md"]);
+    }
+
+    #[test]
+    fn a_note_imported_for_another_project_is_not_overwritten() {
+        let store = Store::open_in_memory().unwrap();
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(
+            a.path().join("deploy.md"),
+            "---\ndescription: Shop deploys go to staging\n---\nShop.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            b.path().join("deploy.md"),
+            "---\ndescription: Blog deploys on Mondays\n---\nBlog.\n",
+        )
+        .unwrap();
+        import_dir(&store, a.path(), Some("shop"), false).unwrap();
+        let r = import_dir(&store, b.path(), Some("blog"), false).unwrap();
+        assert_eq!(r.created + r.updated, 0);
+        assert!(
+            r.skipped[0].1.contains("imported for shop"),
+            "{:?}",
+            r.skipped
+        );
+        let all = store.list(&crate::store::ListFilter::default()).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].title, "Shop deploys go to staging");
+        // The same folder for the same project still updates.
+        std::fs::write(
+            a.path().join("deploy.md"),
+            "---\ndescription: Shop deploys go to staging first\n---\nShop.\n",
+        )
+        .unwrap();
+        let r = import_dir(&store, a.path(), Some("shop"), false).unwrap();
+        assert_eq!(r.updated, 1);
+    }
+
+    #[test]
+    fn a_global_note_can_be_given_a_project_by_importing_its_folder_again() {
+        let store = Store::open_in_memory().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        std::fs::write(
+            a.path().join("deploy.md"),
+            "---\ndescription: Shop deploys go to staging\n---\nShop.\n",
+        )
+        .unwrap();
+        import_dir(&store, a.path(), None, false).unwrap();
+        let r = import_dir(&store, a.path(), Some("shop"), false).unwrap();
+        assert_eq!((r.updated, r.skipped.len()), (1, 0), "{:?}", r.skipped);
+        let all = store.list(&crate::store::ListFilter::default()).unwrap();
+        assert_eq!(all[0].project.as_deref(), Some("shop"));
     }
 }

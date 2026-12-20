@@ -226,6 +226,19 @@ fn claude_mem_part(
     Ok(())
 }
 
+/// The note files (`*.md` but the index) in a memory folder.
+fn note_names(folder: &Path) -> Vec<String> {
+    std::fs::read_dir(folder)
+        .map(|it| {
+            it.filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.ends_with(".md") && n != "MEMORY.md")
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Types claude-mem writes that say why they are left out.
 fn left_out_reason(obs_type: &str) -> &'static str {
     match obs_type {
@@ -282,8 +295,43 @@ pub fn run(
             "\nClaude Code memory folders  {}",
             projects.as_deref().unwrap_or(Path::new("")).display()
         )?;
+        // A note's key is its file name: names found in two folders are
+        // left out everywhere (the winner would follow the folders' order,
+        // and flip on the next run) and named, every run.
+        let mut seen: std::collections::BTreeMap<String, Vec<&PathBuf>> = Default::default();
         for folder in &folders {
-            let r = crate::import::import_dir(store, folder, None, dry)?;
+            for name in note_names(folder) {
+                seen.entry(name).or_default().push(folder);
+            }
+        }
+        // The same file copied into several folders (or one folder reached
+        // twice) is one note: only names whose contents differ clash.
+        let shared: std::collections::BTreeSet<String> = seen
+            .iter()
+            .filter(|(name, at)| {
+                let mut texts = at.iter().map(|f| std::fs::read(f.join(name)).ok());
+                let first = texts.next().flatten();
+                texts.any(|t| t != first)
+            })
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in &shared {
+            // Deleted here: renaming would bring it back, so it is only named.
+            let key = format!("{}{name}", crate::import::SOURCE_PREFIX);
+            if store.deleted_source(&key)?.is_some() {
+                writeln!(
+                    out,
+                    "  not imported, deleted here and in more than one folder: {name}"
+                )?;
+                continue;
+            }
+            writeln!(out, "  not imported, rename one of them: {name} is in")?;
+            for folder in &seen[name] {
+                writeln!(out, "    {}", folder.join(name).display())?;
+            }
+        }
+        for folder in &folders {
+            let r = crate::import::import_dir_except(store, folder, None, dry, &shared)?;
             let name = folder
                 .parent()
                 .and_then(|p| p.file_name())
@@ -304,6 +352,12 @@ pub fn run(
                     format!(", skipped {}", r.skipped.len())
                 }
             )?;
+            // Why each was skipped (the names in two folders are listed above).
+            for (file, why) in &r.skipped {
+                if why != crate::import::NAME_IN_TWO_FOLDERS {
+                    writeln!(out, "    skipped {file}: {why}")?;
+                }
+            }
         }
     }
 
@@ -501,5 +555,137 @@ mod tests {
         std::fs::write(&user, "{}").unwrap();
         std::fs::write(&local, on).unwrap();
         assert!(claude_mem_plugin_on(&user));
+    }
+
+    #[test]
+    fn a_note_name_in_two_folders_overwrites_neither() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = setup(dir.path());
+        let store = Store::open_in_memory().unwrap();
+        report(&store, &sources, true);
+        let first = store.list(&crate::store::ListFilter::default()).unwrap();
+        let shop = first
+            .iter()
+            .find(|m| m.source_key.as_deref() == Some("claude-memory:deploy-rule.md"))
+            .unwrap()
+            .clone();
+        // A second project's folder gets a different note by the same name.
+        let blog = dir
+            .path()
+            .join("projects")
+            .join("C--work-blog")
+            .join("memory");
+        std::fs::create_dir_all(&blog).unwrap();
+        std::fs::write(
+            blog.join("deploy-rule.md"),
+            "---\nname: deploy-rule\ndescription: Deploy the blog on Mondays\ntype: feedback\n---\nMondays only.\n",
+        )
+        .unwrap();
+        for apply in [false, true, true] {
+            let text = report(&store, &sources, apply);
+            assert!(
+                text.contains("not imported, rename one of them: deploy-rule.md is in"),
+                "{text}"
+            );
+            assert!(text.contains("C--work-blog"), "{text}");
+            let now = store.list(&crate::store::ListFilter::default()).unwrap();
+            let same = now.iter().find(|m| m.id == shop.id).unwrap();
+            assert_eq!(
+                (&same.title, &same.body, &same.source_key, &same.updated_at),
+                (&shop.title, &shop.body, &shop.source_key, &shop.updated_at),
+                "the note already here is never written"
+            );
+            assert!(
+                !text.contains("updated 1") && !text.contains("update 1"),
+                "{text}"
+            );
+            assert!(!now.iter().any(|m| m.title.contains("Mondays")));
+        }
+        // Renamed, it comes in.
+        std::fs::rename(blog.join("deploy-rule.md"), blog.join("blog-deploy.md")).unwrap();
+        let text = report(&store, &sources, true);
+        assert!(!text.contains("rename one of them"), "{text}");
+        let now = store.list(&crate::store::ListFilter::default()).unwrap();
+        assert!(now.iter().any(|m| m.title.contains("Mondays")));
+    }
+
+    #[test]
+    fn copies_are_one_note_and_a_skip_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = setup(dir.path());
+        let shop = dir
+            .path()
+            .join("projects")
+            .join("C--work-shop")
+            .join("memory");
+        // The same file in a second folder is the same note.
+        let copy = dir
+            .path()
+            .join("projects")
+            .join("C--work-copy")
+            .join("memory");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::copy(shop.join("deploy-rule.md"), copy.join("deploy-rule.md")).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let text = report(&store, &sources, true);
+        assert!(!text.contains("rename one of them"), "{text}");
+        assert!(text.contains("C--work-copy: 1 notes; added 1"), "{text}");
+        assert!(
+            text.contains("C--work-shop: 1 notes; added 0, updated 0, unchanged 1"),
+            "{text}"
+        );
+        // A note imported earlier for a project is not taken away, and the
+        // report says why.
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            other.join("pinned.md"),
+            "---\ndescription: Pinned for the shop\n---\nShop only.\n",
+        )
+        .unwrap();
+        crate::import::import_dir(&store, &other, Some("shop"), false).unwrap();
+        std::fs::write(
+            shop.join("pinned.md"),
+            "---\ndescription: Another pinned note\n---\nOther.\n",
+        )
+        .unwrap();
+        let text = report(&store, &sources, true);
+        assert!(
+            text.contains("skipped pinned.md: a note by this name was imported for shop"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_shared_name_deleted_here_is_not_offered_for_renaming() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = setup(dir.path());
+        let store = Store::open_in_memory().unwrap();
+        report(&store, &sources, true);
+        let id = store
+            .list(&crate::store::ListFilter::default())
+            .unwrap()
+            .into_iter()
+            .find(|m| m.source_key.as_deref() == Some("claude-memory:deploy-rule.md"))
+            .unwrap()
+            .id;
+        store.delete(id).unwrap();
+        let blog = dir
+            .path()
+            .join("projects")
+            .join("C--work-blog")
+            .join("memory");
+        std::fs::create_dir_all(&blog).unwrap();
+        std::fs::write(
+            blog.join("deploy-rule.md"),
+            "---\ndescription: Deploy the blog on Mondays\n---\nMondays.\n",
+        )
+        .unwrap();
+        let text = report(&store, &sources, true);
+        assert!(
+            text.contains("deleted here and in more than one folder: deploy-rule.md"),
+            "{text}"
+        );
+        assert!(!text.contains("rename one of them"), "{text}");
     }
 }
