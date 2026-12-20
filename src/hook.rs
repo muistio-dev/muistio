@@ -12,9 +12,11 @@
 //!   to the user (only to the user: the model does not see it). No output
 //!   means "nothing to add".
 //!
-//! At session start, when `muistio serve` is running for the store, the
-//! panel's link is shown to the user in `systemMessage`. The link carries
-//! the panel's access token, so it never goes into the model's context.
+//! A new session (or `/clear`) shows the user a short note in
+//! `systemMessage`: what Claude was given, what waits for the user, and,
+//! when `muistio serve` is running for the store, the panel's link. The
+//! link carries the panel's access token, so it never goes into the
+//! model's context.
 //!
 //! This module is the only place that knows that contract.
 //!
@@ -30,6 +32,7 @@
 //! is deliberately available only on the command line, not over MCP, so the
 //! model cannot approve its own suggestions.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -88,6 +91,147 @@ pub const LAST_SESSION_DAYS: f64 = 14.0;
 /// The work log is on unless `MUISTIO_WORK_LOG=0`.
 fn work_log_enabled() -> bool {
     std::env::var("MUISTIO_WORK_LOG").map_or(true, |v| v != "0")
+}
+
+/// The session-start note to the user is on unless `MUISTIO_BANNER=0`.
+fn banner_enabled() -> bool {
+    std::env::var("MUISTIO_BANNER").map_or(true, |v| v != "0")
+}
+
+/// Whether this session start shows the user the note: a new session or
+/// `/clear`. A resumed or compacted session goes on where it was, and the
+/// note would only repeat itself; a subagent is not the user's session. An
+/// agent that names no source gets it.
+fn shows_banner(input: &HookInput) -> bool {
+    banner_enabled()
+        && input.agent_id.as_deref().is_none_or(str::is_empty)
+        && input
+            .source
+            .as_deref()
+            .is_none_or(|s| matches!(s, "startup" | "clear"))
+}
+
+fn has_memories(store: &Store) -> bool {
+    store
+        .connection()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM memory WHERE status != 'retired')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+}
+
+/// How many of the memories given to Claude the user's note names.
+const BANNER_TITLES: usize = 3;
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// The note the user sees when a session starts (in `systemMessage`, never
+/// in the model's context): what the session was given from the store, what
+/// waits for the user, the last session here, and the panel's link. A few
+/// lines: the figures come from the injection itself, so the note cannot
+/// disagree with what Claude got.
+fn banner(
+    store: &Store,
+    injection: Option<&inject::Injection>,
+    last: Option<&worklog::SessionWork>,
+    panel: Option<&str>,
+) -> Result<String> {
+    let conn = store.connection();
+    let kept: i64 = conn.query_row(
+        "SELECT count(*) FROM memory WHERE status != 'retired'",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut lines = Vec::new();
+    match injection.filter(|i| !i.items.is_empty()) {
+        Some(i) => {
+            // One query for all of them: kind, status and title are enough.
+            let ids: Vec<String> = i.items.iter().map(|(id, _)| id.to_string()).collect();
+            let mut rows: HashMap<i64, (String, String, String)> = HashMap::new();
+            let mut stmt = conn.prepare(&format!(
+                "SELECT id, kind, status, title FROM memory WHERE id IN ({})",
+                ids.join(",")
+            ))?;
+            for row in stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))? {
+                let (id, rest) = row?;
+                rows.insert(id, rest);
+            }
+            let (mut rules, mut suspect, mut first) = (0, 0, Vec::new());
+            for (id, _) in &i.items {
+                if let Some((kind, status, title)) = rows.get(id) {
+                    rules += usize::from(kind == "rule");
+                    suspect += usize::from(status == "suspect");
+                    if first.len() < BANNER_TITLES {
+                        first.push(format!("  · #{id} {}", clip(title, 70)));
+                    }
+                }
+            }
+            let mut detail = vec![plural(rules, "rule", "rules")];
+            if suspect > 0 {
+                detail.push(format!("{suspect} suspect"));
+            }
+            detail.push(format!("~{} tokens", i.total_tokens));
+            lines.push(format!(
+                "Muistio: {} of {kept} loaded into this session ({}), first:",
+                plural(i.items.len(), "memory", "memories"),
+                detail.join(", ")
+            ));
+            lines.extend(first);
+        }
+        None => lines.push(format!(
+            "Muistio: none of {kept} memories matched this start"
+        )),
+    }
+    let pending: i64 = conn.query_row(
+        "SELECT count(*) FROM suggestion WHERE status = 'pending'",
+        [],
+        |r| r.get(0),
+    )?;
+    if pending > 0 {
+        lines.push(format!(
+            "  {} for you to approve or reject: `muistio suggestions`{}",
+            plural(pending as usize, "suggestion waits", "suggestions wait"),
+            if panel.is_some() {
+                ", or the panel"
+            } else {
+                ""
+            }
+        ));
+    }
+    let suspect: i64 = conn.query_row(
+        "SELECT count(*) FROM memory WHERE status = 'suspect'",
+        [],
+        |r| r.get(0),
+    )?;
+    if suspect > 0 {
+        lines.push(format!(
+            "  {} changed since written: `muistio list --suspect`",
+            plural(suspect as usize, "memory's source", "memories' sources")
+        ));
+    }
+    if let Some(w) = last {
+        let mut line = format!(
+            "  last session here {} UTC: {}",
+            worklog::short_time(&w.ended_at),
+            plural(w.files.len(), "file edited", "files edited")
+        );
+        if !w.commits.is_empty() {
+            line.push_str(&format!(
+                ", {}",
+                plural(w.commits.len(), "commit", "commits")
+            ));
+        }
+        line.push_str(" (`muistio worklog`)");
+        lines.push(line);
+    }
+    if let Some(url) = panel {
+        lines.push(format!("  panel: {url}"));
+    }
+    Ok(lines.join("\n"))
 }
 
 /// SessionStart sources after which the model no longer has earlier
@@ -253,39 +397,66 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
             }
             let panel = (event == "SessionStart")
                 .then(|| crate::serve::live_url(db_path))
-                .flatten()
-                .map(|url| format!("Muistio panel: {url}"));
-            let mut policy = Policy::from_env(trigger);
-            if policy.budget == 0 {
-                return Ok(panel.map(|m| json!({ "systemMessage": m })));
-            }
-            // At session start, one line about the last session with edits
-            // here, paid for out of the same budget.
+                .flatten();
             // A resumed transcript already has the line.
             let resumed = input.source.as_deref() == Some("resume");
-            let last = match trigger {
+            let last_work = match trigger {
                 Trigger::SessionStart if work_log_enabled() && !resumed => {
-                    worklog::last_session_line(&store, &project, session, LAST_SESSION_DAYS)
+                    worklog::last_session(&store, &project, session, LAST_SESSION_DAYS)
                         .unwrap_or_else(|e| {
                             log_line(&format!("work log: {e:#}"));
                             None
                         })
-                        .filter(|l| estimate_tokens(l) + 1 < policy.budget)
                 }
                 _ => None,
             };
-            if let Some(l) = &last {
-                policy.budget -= estimate_tokens(l) + 1;
+            let mut policy = Policy::from_env(trigger);
+            let injecting = policy.budget > 0;
+            let mut injection = None;
+            let mut last = None;
+            if injecting {
+                // At session start, one line about the last session with
+                // edits here, paid for out of the same budget.
+                last = last_work
+                    .as_ref()
+                    .map(worklog::session_line)
+                    .filter(|l| estimate_tokens(l) + 1 < policy.budget);
+                if let Some(l) = &last {
+                    policy.budget -= estimate_tokens(l) + 1;
+                }
+                injection =
+                    inject::build(&store, trigger, &project, &context, julian_now(), &policy)?;
             }
-            let injection =
-                inject::build(&store, trigger, &project, &context, julian_now(), &policy)?;
+            let panel_line = || panel.as_deref().map(|u| format!("Muistio panel: {u}"));
+            // Budget 0 turns session start off, note included; an empty
+            // store has nothing to tell (the panel's link still shows).
+            let message = if event == "SessionStart"
+                && shows_banner(input)
+                && injecting
+                && has_memories(&store)
+            {
+                banner(
+                    &store,
+                    injection.as_ref(),
+                    last_work.as_ref(),
+                    panel.as_deref(),
+                )
+                .map(Some)
+                .unwrap_or_else(|e| {
+                    // The panel's link still reaches the user.
+                    log_line(&format!("banner: {e:#}"));
+                    panel_line()
+                })
+            } else {
+                panel_line()
+            };
             let text = match (injection.map(|i| i.text), last) {
                 (Some(t), Some(l)) => Some(format!("{t}\n{l}")),
                 (Some(t), None) => Some(t),
                 (None, Some(l)) => Some(l),
                 (None, None) => None,
             };
-            Ok(match (text, panel) {
+            Ok(match (text, message) {
                 (Some(t), Some(m)) => {
                     let mut out = context_output(event, t);
                     out["systemMessage"] = json!(m);
@@ -743,15 +914,16 @@ mod tests {
             source: Some("startup".into()),
             ..HookInput::default()
         };
+        let message = |out: &Value| out["systemMessage"].as_str().unwrap().to_string();
         let out = handle("SessionStart", &input, &db).unwrap().unwrap();
-        assert!(out.get("systemMessage").is_none(), "no panel running");
+        assert!(!message(&out).contains("panel"), "no panel running");
 
         let mut panel = crate::serve::Panel::bind(&db, 0).unwrap();
         let url = panel.url();
         let published = panel.publish(&db).unwrap();
         std::thread::spawn(move || panel.run());
         let out = handle("SessionStart", &input, &db).unwrap().unwrap();
-        assert_eq!(out["systemMessage"], format!("Muistio panel: {url}"));
+        assert!(message(&out).contains(&format!("panel: {url}")));
         let token = url.rsplit("#t=").next().unwrap();
         let context = out["hookSpecificOutput"]["additionalContext"]
             .as_str()
@@ -761,9 +933,89 @@ mod tests {
             !context.contains(token),
             "the token never reaches the model"
         );
+        // Resumed: the note is not repeated, but a running panel's link is.
+        let resume = HookInput {
+            session_id: input.session_id.clone(),
+            cwd: input.cwd.clone(),
+            source: Some("resume".into()),
+            ..HookInput::default()
+        };
+        let out = handle("SessionStart", &resume, &db).unwrap().unwrap();
+        assert_eq!(out["systemMessage"], format!("Muistio panel: {url}"));
         drop(published);
         let out = handle("SessionStart", &input, &db).unwrap().unwrap();
-        assert!(out.get("systemMessage").is_none(), "stopped panel");
+        assert!(!message(&out).contains("panel"), "stopped panel");
+        let out = handle("SessionStart", &resume, &db).unwrap();
+        assert!(
+            out.is_none_or(|o| o.get("systemMessage").is_none()),
+            "no note on resume"
+        );
+    }
+
+    #[test]
+    fn a_new_session_tells_the_user_what_it_got_and_what_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("m.db");
+        let store = Store::open(&db).unwrap();
+        let rule = |title: &str| NewMemory {
+            kind: Kind::Rule,
+            title: title.into(),
+            body: format!("{title}, every time."),
+            project: None,
+            anchors: Vec::new(),
+            source_key: None,
+            aliases: Vec::new(),
+        };
+        let id = gate::write(
+            &store,
+            &rule("Always run the linter before a commit"),
+            gate::Approval::Explicit,
+        )
+        .unwrap()
+        .id();
+        gate::suggest(&store, &rule("Tag releases from main only"), Some("old")).unwrap();
+        drop(store);
+        let input = |source: &str| HookInput {
+            session_id: Some("s".into()),
+            cwd: Some(dir.path().to_string_lossy().to_string()),
+            source: Some(source.into()),
+            ..HookInput::default()
+        };
+        let out = handle("SessionStart", &input("startup"), &db)
+            .unwrap()
+            .unwrap();
+        let shown = out["systemMessage"].as_str().unwrap();
+        assert!(
+            shown.starts_with("Muistio: 1 memory of 1 loaded into this session (1 rule, ~"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(&format!("#{id} Always run the linter")),
+            "{shown}"
+        );
+        assert!(shown.contains("1 suggestion waits"), "{shown}");
+        let context = out["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            !context.contains("loaded into this session"),
+            "the note is the user's, not the model's"
+        );
+        // A subagent's start is not the user's session.
+        let sub = HookInput {
+            agent_id: Some("helper".into()),
+            ..input("startup")
+        };
+        let out = handle("SessionStart", &sub, &db).unwrap();
+        assert!(out.is_none_or(|o| o.get("systemMessage").is_none()));
+
+        // `/clear` starts afresh: the note again. Compacting goes on.
+        let out = handle("SessionStart", &input("clear"), &db)
+            .unwrap()
+            .unwrap();
+        assert!(out["systemMessage"].as_str().is_some());
+        let out = handle("SessionStart", &input("compact"), &db).unwrap();
+        assert!(out.is_none_or(|o| o.get("systemMessage").is_none()));
     }
 
     #[test]
@@ -790,11 +1042,11 @@ mod tests {
                 source: Some("startup".into()),
                 ..HookInput::default()
             };
-            handle("SessionStart", &input, &db).unwrap().map(|v| {
+            // What the model gets; the user's note comes every time.
+            handle("SessionStart", &input, &db).unwrap().and_then(|v| {
                 v["hookSpecificOutput"]["additionalContext"]
                     .as_str()
-                    .unwrap()
-                    .to_string()
+                    .map(String::from)
             })
         };
         assert_eq!(start("s0"), None, "nothing yet");

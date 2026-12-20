@@ -126,6 +126,16 @@ Memories belong to the current project (the nearest directory with `.git`) unles
 `muistio install` sets up the four hooks and the MCP server. `integrations/claude-code/` is the same as a plugin: `hooks/hooks.json` wires the four hooks, `.mcp.json` the MCP server; both expect `muistio` on `PATH`.
 
 - **SessionStart** injects the owner's top rules and decisions, and the facts they indexed, as one line each (default budget 1 500 tokens).
+  It also shows *you* (never the model) a few lines on a new session or after `/clear`: how many memories the session was given and the first of them, suggestions waiting for your approval, memories whose source changed, the last session in this project, and the panel's link while `muistio serve` runs. For example:
+  ```
+  Muistio: 9 memories of 140 loaded into this session (6 rules, ~610 tokens), first:
+    · #12 Money is stored as integer cents, never as floats
+    · #4 Deploy to staging first; production only after the smoke tests pass
+    · #31 Lint must report zero warnings before merge
+    2 suggestions wait for you to approve or reject: `muistio suggestions`
+    last session here 2026-03-02 14:10 UTC: 5 files edited, 2 commits (`muistio worklog`)
+  ```
+  A resumed or compacted session goes on without it, and an empty store shows nothing. `MUISTIO_BANNER=0` turns it off (as does `MUISTIO_BUDGET_SESSIONSTART=0`, with the injection).
 - **UserPromptSubmit** injects memories relevant to the prompt (600 tokens, relevance threshold 3.0), each at most once per session.
 - **PreToolUse** speaks only when a file tool touches a file that a memory is anchored to (300 tokens), so it is silent almost always.
 - **Stop** turns lines starting with `Lesson:` (or the same word in the other languages it knows: `Ders:`, `Oppi:`, `Lektion:`, `Leçon :`, `Lección:`, `Lição:`, `Lezione:`, `Урок:`, `教训：`, `教訓:`) in Claude's last message into *suggestions* and tells you how to keep them: `muistio approve <id>` or `muistio reject <id>`, or the buttons in `muistio serve`. Approval exists only on the command line and in that local panel, never over MCP, so the model cannot approve its own suggestions through its tools. A line like this in your `CLAUDE.md` asks Claude for them: *"When you learn something worth keeping, end your message with a line `Lesson: …`."*

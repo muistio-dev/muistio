@@ -270,6 +270,25 @@ pub fn render(w: &SessionWork, max_files: usize, max_commits: usize) -> String {
     line
 }
 
+/// The last other session with edits in this project within `days`.
+pub fn last_session(
+    store: &Store,
+    project: &str,
+    current: &str,
+    days: f64,
+) -> Result<Option<SessionWork>> {
+    let recent = sessions(store, Some(project), days, None, 2)?;
+    Ok(recent.into_iter().find(|w| w.session_id != current))
+}
+
+/// The session-start line about `w` for the model.
+pub fn session_line(w: &SessionWork) -> String {
+    format!(
+        "Last session with edits here, {} (`muistio worklog` for more)",
+        render(w, 6, 3)
+    )
+}
+
 /// The session-start line about the last other session with edits in this
 /// project within `days`, or `None`.
 pub fn last_session_line(
@@ -278,16 +297,7 @@ pub fn last_session_line(
     current: &str,
     days: f64,
 ) -> Result<Option<String>> {
-    let recent = sessions(store, Some(project), days, None, 2)?;
-    Ok(recent
-        .into_iter()
-        .find(|w| w.session_id != current)
-        .map(|w| {
-            format!(
-                "Last session with edits here, {} (`muistio worklog` for more)",
-                render(&w, 6, 3)
-            )
-        }))
+    Ok(last_session(store, project, current, days)?.map(|w| session_line(&w)))
 }
 
 #[cfg(test)]
