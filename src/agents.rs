@@ -377,7 +377,7 @@ pub fn install_note(agent: Agent) -> Option<&'static str> {
 pub fn config_help(agent: Agent) -> &'static str {
     match agent {
         Agent::Claude => {
-            "Merge into ~/.claude/settings.json. MCP: claude mcp add muistio -- muistio mcp"
+            "Merge into ~/.claude/settings.json. MCP: claude mcp add --scope user muistio -- muistio mcp"
         }
         Agent::Codex => {
             "Merge into ~/.codex/hooks.json, then review and trust the hooks with /hooks. \
