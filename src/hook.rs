@@ -244,8 +244,10 @@ fn context_output(event: &str, text: String) -> Value {
 
 fn cwd_of(input: &HookInput) -> Result<PathBuf> {
     match input.cwd.as_deref().filter(|c| !c.is_empty()) {
-        Some(c) => Ok(PathBuf::from(c)),
-        None => std::env::current_dir().context("no cwd in hook input"),
+        Some(c) => Ok(crate::paths::physical(Path::new(c))),
+        None => std::env::current_dir()
+            .map(|c| crate::paths::physical(&c))
+            .context("no cwd in hook input"),
     }
 }
 
@@ -274,7 +276,7 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
                         return Ok(None);
                     };
                     raw_file = Some(raw);
-                    file_path = normalize_path(Path::new(raw), &cwd);
+                    file_path = normalize_path(&crate::paths::physical(&cwd.join(raw)), &cwd);
                     Trigger::File(&file_path)
                 }
             };

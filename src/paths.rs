@@ -92,10 +92,48 @@ pub fn utc_stamp(secs: u64) -> String {
     )
 }
 
+/// `path` as the file system names it: the longest part of it that exists
+/// is resolved (symlinks, Windows short names such as `RUNNER~1`,
+/// junctions), the rest is kept as written. Applied once where a path comes
+/// in from outside (a working directory, a hook's file path, an anchor
+/// given to `remember`), so the same folder reached two ways is one
+/// project and one file; `normalize_path` itself stays free of system calls.
+pub fn physical(path: &Path) -> PathBuf {
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+    for dir in path.ancestors() {
+        if let Ok(real) = std::fs::canonicalize(dir) {
+            let mut out = plain_prefix(real);
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match dir.file_name() {
+            Some(name) => rest.push(name),
+            None => break,
+        }
+    }
+    path.to_path_buf()
+}
+
+/// A canonical Windows path without its `\\?\` prefix, as other paths are
+/// written (`C:\x`, `\\server\share\x`); unchanged elsewhere.
+fn plain_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    match s.strip_prefix(r"\\?\") {
+        Some(disk) if disk.as_bytes().get(1) == Some(&b':') => PathBuf::from(disk),
+        _ => path,
+    }
+}
+
 /// Turn a path into the key Muistio stores and compares: absolute (relative
 /// paths are joined to `cwd`), `.` and `..` resolved lexically, forward
 /// slashes, and lowercased on Windows where the file system ignores case.
 /// Symlinks are not resolved: that would cost a system call per anchor.
+/// Paths from outside go through [`physical`] first.
 pub fn normalize_path(path: &Path, cwd: &Path) -> String {
     let joined;
     let abs = if path.is_absolute() {

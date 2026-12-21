@@ -19,7 +19,9 @@ use crate::store::{ListFilter, Store, julian_now};
 use crate::verify::{self, Depth};
 
 pub fn cwd() -> Result<PathBuf> {
-    std::env::current_dir().context("cannot read the current directory")
+    std::env::current_dir()
+        .map(|c| crate::paths::physical(&c))
+        .context("cannot read the current directory")
 }
 
 /// Resolve `--project` / `--all-projects` into a scope.

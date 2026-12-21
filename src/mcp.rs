@@ -426,7 +426,7 @@ impl ServerHandler for MuistioServer {
 /// Run the server on stdin/stdout until the client disconnects.
 pub fn serve(db_path: &Path) -> Result<()> {
     let store = Store::open(db_path)?;
-    let cwd = std::env::current_dir().context("cannot read the current directory")?;
+    let cwd = crate::commands::cwd()?;
     let server = MuistioServer::new(store, cwd);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

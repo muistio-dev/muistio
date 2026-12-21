@@ -25,7 +25,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --all-targets
+      - run: cargo test --all-targets --no-fail-fast
+      # macOS reaches its temp folder through a symlink (/var is /private/var),
+      # so the same folder has two names. Run the tests that way on Linux too,
+      # so a path compared by one name and stored by the other fails here.
+      - name: cargo test, temp folder behind a symlink
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p "$RUNNER_TEMP/real"
+          ln -s "$RUNNER_TEMP/real" "$RUNNER_TEMP/link"
+          TMPDIR="$RUNNER_TEMP/link" cargo test --all-targets --no-fail-fast
 
   msrv:
     name: minimum supported Rust (1.88)

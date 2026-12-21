@@ -30,7 +30,7 @@ use std::time::UNIX_EPOCH;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::model::{AnchorKind, AnchorState, NewAnchor};
-use crate::paths::{git_root, normalize_path};
+use crate::paths::{git_root, normalize_path, physical};
 
 /// 64-bit FNV-1a, tagged with its name.
 pub fn fingerprint(normalized: &str) -> String {
@@ -121,7 +121,7 @@ pub fn split_span(spec: &str) -> (&str, Option<(u32, u32)>) {
 
 fn file_span(spec: &str, cwd: &Path) -> Result<NewAnchor> {
     let (raw_path, range) = split_span(spec);
-    let path = normalize_path(Path::new(raw_path), cwd);
+    let path = normalize_path(&physical(&cwd.join(raw_path)), cwd);
     let text = std::fs::read(&path).with_context(|| format!("cannot read {raw_path}"))?;
     let text = String::from_utf8_lossy(&text);
     let (start, end) = match range {
@@ -180,7 +180,10 @@ pub(crate) fn is_hex_sha(s: &str) -> bool {
 
 fn commit(spec: &str, cwd: &Path) -> Result<NewAnchor> {
     let (sha, repo_dir): (&str, PathBuf) = match spec.split_once('@') {
-        Some((sha, dir)) => (sha, PathBuf::from(normalize_path(Path::new(dir), cwd))),
+        Some((sha, dir)) => (
+            sha,
+            PathBuf::from(normalize_path(&physical(&cwd.join(dir)), cwd)),
+        ),
         None => (spec, cwd.to_path_buf()),
     };
     ensure!(
@@ -224,7 +227,7 @@ fn symbol(spec: &str, cwd: &Path) -> Result<NewAnchor> {
         bail!("symbol anchors look like symbol:<name>@<file>");
     };
     ensure!(!name.trim().is_empty(), "empty symbol name");
-    let path = normalize_path(Path::new(raw_path), cwd);
+    let path = normalize_path(&physical(&cwd.join(raw_path)), cwd);
     let text = std::fs::read(&path).with_context(|| format!("cannot read {raw_path}"))?;
     ensure!(
         contains_identifier(&String::from_utf8_lossy(&text), name),

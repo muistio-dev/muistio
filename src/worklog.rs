@@ -36,7 +36,7 @@ const MAX_COMMITS: usize = 20;
 /// it, relative to `cwd`, the session's working directory). The normalized
 /// path is the key; the path as written, with `/` separators, is shown.
 pub fn record_edit(store: &Store, session: &str, cwd: &Path, raw: &str, tool: &str) -> Result<()> {
-    let path = normalize_path(Path::new(raw), cwd);
+    let path = normalize_path(&crate::paths::physical(&cwd.join(raw)), cwd);
     let shown = cwd
         .join(raw)
         .to_string_lossy()
