@@ -191,6 +191,16 @@ Budgets and thresholds can be changed per hook: `MUISTIO_BUDGET_SESSIONSTART=0` 
 
 Development and releases use the latest stable Rust. The MSRV is **1.88** (`rust-version` in `Cargo.toml`, checked in CI). It is raised only when a dependency or a language feature we actually need requires it, and every raise is noted in the changelog or commit message. Users of the prebuilt binaries need no Rust at all.
 
+## Sponsors
+
+Muistio has no ads: nothing in your terminal, your session-start note, the panel or your agent's context is paid for, and Muistio never asks the model to pass anything on. It is funded by [GitHub Sponsors](https://github.com/sponsors/muistio-dev) instead, in three tiers:
+
+- **Supporter**, 5 USD a month: your name in the thanks below.
+- **Team**, 50 USD a month: your logo on the sponsor page of the Muistio site.
+- **Company**, 250 USD a month: your logo on the home and sponsor pages, and a line of thanks in the docs.
+
+Thanks to everyone who sponsors Muistio. No sponsors yet: yours could be the first.
+
 ## License
 
 Licensed under either of
