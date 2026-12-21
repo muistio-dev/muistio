@@ -146,6 +146,8 @@ Memories belong to the current project (the nearest directory with `.git`) unles
 
   Panel  http://127.0.0.1:37780/#t=…
   ```
+  Installed as the Claude Code plugin, the note is drawn instead in a framed card titled `muistio`, with the Finnish flag beside it (`integrations/claude-code/hooks/card.ts`, a Claude Code mod): the hook writes the note to a file the mod names and prints nothing itself. The card is display only, never in the transcript; where the mod cannot draw (another surface, an older Claude Code), the plain note shows as before.
+
   A resumed or compacted session goes on without it, and an empty store shows nothing. Colour goes to Claude Code only (other agents get the same note without it); `NO_COLOR` or `MUISTIO_BANNER=plain` leaves it out. `MUISTIO_BANNER=0` turns it off, the panel's link included (as does `MUISTIO_BUDGET_SESSIONSTART=0`, with the injection). The model still gets only one line, about the last session.
 
   When no panel runs for the default store, session start begins `muistio serve` in the background (detached, holding none of the hook's handles, so the session does not wait for it) and shows its link, which stays the same from launch to launch. `MUISTIO_PANEL=0` turns this off; `MUISTIO_PANEL=1` turns it on for a store given with `--db` or `$MUISTIO_DB`, which otherwise never starts one by itself.

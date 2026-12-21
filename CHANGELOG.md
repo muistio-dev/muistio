@@ -17,6 +17,7 @@ First public version (0.1.0), not yet tagged.
 - `view` (one HTML page), `serve` (a live local panel at a fixed address, `http://127.0.0.1:37780/`, with a kept access token so the link can be bookmarked; a new session starts it in the background when none runs and shows you its link; `serve --stop` stops it), `statusline`, and a work log of the files each session edited and their commits.
 - The note a new session shows you is laid out in the colours of the Finnish flag, with a flag mark: the first eight memories it was given (marked by kind), what waits for you, the last five sessions with edits in the project (newest commit, then files), memories written in the last seven days, and the panel's link, in local time. Other agents get it without colour; `NO_COLOR` or `MUISTIO_BANNER=plain` leaves colour out.
 - The repository is a Claude Code plugin marketplace (`.claude-plugin/marketplace.json`).
+- The Claude Code plugin draws the session-start note as a framed card with the Finnish flag beside it (a Claude Code mod, `hooks/card.ts`); the hook writes the note to the file the mod names instead of `systemMessage`, and falls back to `systemMessage` if it cannot.
 - A store is upgraded under the write lock in one transaction, after a verified backup; without the backup the upgrade does not run.
 - Release binaries for Linux, macOS and Windows built from a tag.
 

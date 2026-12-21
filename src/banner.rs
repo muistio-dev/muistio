@@ -204,6 +204,16 @@ fn project_name(project: &str) -> &str {
         .unwrap_or(project)
 }
 
+/// Where the note is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// As `systemMessage`: the flag mark and the name head the note.
+    Note,
+    /// In the Claude Code mod's card, which draws the name as its title
+    /// and the flag beside the text: neither is in the note.
+    Card,
+}
+
 pub fn render(
     store: &Store,
     injection: Option<&Injection>,
@@ -211,6 +221,7 @@ pub fn render(
     panel: Option<&str>,
     project: &str,
     colour: bool,
+    layout: Layout,
 ) -> Result<String> {
     let p = Paint { on: colour };
     let conn = store.connection();
@@ -278,14 +289,22 @@ pub fn render(
             plural(kept as usize, "memory", "memories")
         ),
     };
-    out.push(format!(
-        "{}  {}{}",
-        p.flag_row(0),
-        p.heading("muistio"),
-        p.dim(&format!("  ·  {}", project_name(project)))
-    ));
-    out.push(format!("{}  {summary}", p.flag_row(1)));
-    out.push(format!("{}  {}", p.flag_row(2), p.dim(&now)));
+    match layout {
+        Layout::Note => {
+            out.push(format!(
+                "{}  {}{}",
+                p.flag_row(0),
+                p.heading("muistio"),
+                p.dim(&format!("  ·  {}", project_name(project)))
+            ));
+            out.push(format!("{}  {summary}", p.flag_row(1)));
+            out.push(format!("{}  {}", p.flag_row(2), p.dim(&now)));
+        }
+        Layout::Card => {
+            out.push(p.dim(&format!("{}  ·  {now}", project_name(project))));
+            out.push(summary);
+        }
+    }
 
     // The memories given, kind by marker.
     if let Some(i) = given {
@@ -441,7 +460,12 @@ pub fn render(
     }
     // Claude Code puts `SessionStart:startup says:` before the first line;
     // starting on the next one keeps the flag's rows in line.
-    Ok(format!("\n{}", out.join("\n")))
+    Ok(match layout {
+        // Claude Code puts "SessionStart:startup says:" before the first
+        // line; the flag starts on the next one.
+        Layout::Note => format!("\n{}", out.join("\n")),
+        Layout::Card => out.join("\n"),
+    })
 }
 
 #[cfg(test)]

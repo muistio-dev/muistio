@@ -9,7 +9,7 @@
   "plugins": [
     {
       "name": "muistio",
-      "version": "0.1.0",
+      "version": "0.2.1",
       "source": "./integrations/claude-code",
       "description": "Anchored, budgeted memory for Claude Code: notes that know when their source changed. Requires `muistio` on PATH."
     }

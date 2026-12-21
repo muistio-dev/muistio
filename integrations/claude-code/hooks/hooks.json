@@ -1,5 +1,6 @@
 {
   "description": "Muistio: inject relevant memories within a token budget; suggest lessons at Stop (written only after `muistio approve`). Requires `muistio` on PATH.",
+  "modules": ["./card.ts"],
   "hooks": {
     "SessionStart": [
       { "hooks": [{ "type": "command", "command": "muistio hook SessionStart", "timeout": 5 }] }

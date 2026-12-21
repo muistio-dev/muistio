@@ -19,6 +19,12 @@
 //! ([`crate::serve::autostart`]). The link carries the panel's access
 //! token, so it never goes into the model's context.
 //!
+//! Where Claude Code's plugin mod asks for it (`muistio_session_start_card_file`
+//! in the input), the note goes to that file instead, as `{"text": ...}`,
+//! and the mod draws it in a framed card with the flag beside it; the card
+//! is display only, never in the transcript. If the file cannot be written,
+//! the note goes to `systemMessage` as usual.
+//!
 //! This module is the only place that knows that contract.
 //!
 //! Muistio's hooks never block, deny or alter anything, and never break the
@@ -83,6 +89,25 @@ pub struct HookInput {
     /// Set when the hook fires inside a subagent (or teammate).
     #[serde(default)]
     pub agent_id: Option<String>,
+    /// Set at session start by the Claude Code plugin's card mod
+    /// (`integrations/claude-code/hooks/card.ts`): a file in the plugin's
+    /// data folder where the note is written for the mod to draw as a
+    /// framed card, in place of `systemMessage`.
+    #[serde(default, rename = "muistio_session_start_card_file")]
+    pub card_file: Option<String>,
+}
+
+/// Writes the session-start note where the card mod reads it: the whole
+/// file at once, so the mod never reads half of it.
+fn write_card(path: &str, note: &str) -> Result<()> {
+    let path = Path::new(path);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec(&json!({ "text": note }))?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 /// How far back the session-start line looks for the last session.
@@ -350,6 +375,10 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
                 && injecting
                 && has_memories(&store)
             {
+                let layout = match input.card_file {
+                    Some(_) => crate::banner::Layout::Card,
+                    None => crate::banner::Layout::Note,
+                };
                 crate::banner::render(
                     &store,
                     injection.as_ref(),
@@ -357,8 +386,28 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
                     panel.as_deref(),
                     &project,
                     crate::banner::colour_wanted(),
+                    layout,
                 )
-                .map(Some)
+                .map(|note| match input.card_file.as_deref() {
+                    // Drawn by the mod; nothing in `systemMessage`.
+                    Some(path) => match write_card(path, &note) {
+                        Ok(()) => None,
+                        Err(e) => {
+                            log_line(&format!("card: {e:#}"));
+                            crate::banner::render(
+                                &store,
+                                injection.as_ref(),
+                                &recent_work,
+                                panel.as_deref(),
+                                &project,
+                                crate::banner::colour_wanted(),
+                                crate::banner::Layout::Note,
+                            )
+                            .ok()
+                        }
+                    },
+                    None => Some(note),
+                })
                 .unwrap_or_else(|e| {
                     // The panel's link still reaches the user.
                     log_line(&format!("banner: {e:#}"));
@@ -1030,6 +1079,48 @@ mod tests {
             !context.contains("given to Claude"),
             "the note is the user's, not the model's"
         );
+        // The Claude Code mod asks for the note in a file, to draw it as a
+        // card: nothing in `systemMessage`, the context unchanged.
+        let card = dir.path().join("cards").join("s.1.json");
+        let asked = HookInput {
+            card_file: Some(card.to_string_lossy().to_string()),
+            ..input("startup")
+        };
+        let out = handle("SessionStart", &asked, &db).unwrap().unwrap();
+        assert!(out.get("systemMessage").is_none(), "{out}");
+        assert!(out["hookSpecificOutput"]["additionalContext"].is_string());
+        let written: Value = serde_json::from_slice(&std::fs::read(&card).unwrap()).unwrap();
+        let text = plain(written["text"].as_str().unwrap());
+        assert!(!text.starts_with('\n'), "{text}");
+        assert!(
+            !text.contains('█') && !text.contains('░'),
+            "the mod draws the flag: {text}"
+        );
+        assert!(
+            text.lines()
+                .nth(1)
+                .unwrap()
+                .starts_with("1 of 1 memory given to Claude"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("#{id} Always run the linter")),
+            "{text}"
+        );
+        // A file it cannot write: the note goes to `systemMessage` after all.
+        let blocked = HookInput {
+            card_file: Some(
+                dir.path()
+                    .join("cards")
+                    .join("s.1.json")
+                    .join("x.json")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+            ..input("startup")
+        };
+        let out = handle("SessionStart", &blocked, &db).unwrap().unwrap();
+        assert!(plain(out["systemMessage"].as_str().unwrap()).contains("given to Claude"));
         // A subagent's start is not the user's session.
         let sub = HookInput {
             agent_id: Some("helper".into()),
