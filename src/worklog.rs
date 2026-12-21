@@ -36,9 +36,12 @@ const MAX_COMMITS: usize = 20;
 /// it, relative to `cwd`, the session's working directory). The normalized
 /// path is the key; the path as written, with `/` separators, is shown.
 pub fn record_edit(store: &Store, session: &str, cwd: &Path, raw: &str, tool: &str) -> Result<()> {
-    let path = normalize_path(&crate::paths::physical(&cwd.join(raw)), cwd);
-    let shown = cwd
-        .join(raw)
+    // Key, shown path and project all come from the one resolved path, so
+    // `relative` can strip the project from what is shown.
+    let cwd = &crate::paths::physical(cwd);
+    let full = crate::paths::physical(&cwd.join(raw));
+    let path = normalize_path(&full, cwd);
+    let shown = full
         .to_string_lossy()
         .trim_start_matches(r"\\?\")
         .replace('\\', "/");
@@ -306,14 +309,16 @@ mod tests {
 
     fn store_with_edits() -> (tempfile::TempDir, Store, String) {
         let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("app");
+        // Resolved as the hook resolves its working directory.
+        let home = crate::paths::physical(dir.path());
+        let repo = home.join("app");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::create_dir_all(repo.join("src")).unwrap();
         let store = Store::open_in_memory().unwrap();
         let file = |n: &str| repo.join("src").join(n).to_string_lossy().to_string();
-        record_edit(&store, "s1", dir.path(), &file("a.rs"), "Edit").unwrap();
-        record_edit(&store, "s1", dir.path(), &file("b.rs"), "Write").unwrap();
-        record_edit(&store, "s1", dir.path(), &file("b.rs"), "Edit").unwrap();
+        record_edit(&store, "s1", &home, &file("a.rs"), "Edit").unwrap();
+        record_edit(&store, "s1", &home, &file("b.rs"), "Write").unwrap();
+        record_edit(&store, "s1", &home, &file("b.rs"), "Edit").unwrap();
         record_edit(&store, "s2", &repo, &file("c.rs"), "Edit").unwrap();
         let project = detect_project(&repo);
         (dir, store, project)
@@ -331,7 +336,7 @@ mod tests {
         );
         // s1 ran from the parent directory: found by its files' project and
         // by its own working directory.
-        let home = detect_project(dir.path());
+        let home = detect_project(&crate::paths::physical(dir.path()));
         let from_home = sessions(&store, Some(&home), 7.0, None, 10).unwrap();
         assert_eq!(
             from_home

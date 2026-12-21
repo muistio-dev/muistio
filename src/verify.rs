@@ -628,7 +628,8 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
+        // Resolved as the CLI resolves its working directory.
+        let root = &crate::paths::physical(dir.path());
         run_git(root, &["init", "-q"]);
         fs::create_dir(root.join("src")).unwrap();
         fs::write(root.join("src/rates.rs"), SRC).unwrap();
