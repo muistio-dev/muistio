@@ -33,7 +33,6 @@
 //! is deliberately available only on the command line, not over MCP, so the
 //! model cannot approve its own suggestions.
 
-use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -121,119 +120,6 @@ fn has_memories(store: &Store) -> bool {
             |r| r.get::<_, bool>(0),
         )
         .unwrap_or(false)
-}
-
-/// How many of the memories given to Claude the user's note names.
-const BANNER_TITLES: usize = 8;
-
-/// How many recent sessions with edits here the user's note lists.
-const BANNER_SESSIONS: usize = 5;
-
-fn plural(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
-}
-
-/// The note the user sees when a session starts (in `systemMessage`, never
-/// in the model's context): what the session was given from the store, what
-/// waits for the user, the recent sessions with edits here (newest first),
-/// and the panel's link. The figures come from the injection itself, so the
-/// note cannot disagree with what Claude got.
-fn banner(
-    store: &Store,
-    injection: Option<&inject::Injection>,
-    recent: &[worklog::SessionWork],
-    panel: Option<&str>,
-) -> Result<String> {
-    let conn = store.connection();
-    let kept: i64 = conn.query_row(
-        "SELECT count(*) FROM memory WHERE status != 'retired'",
-        [],
-        |r| r.get(0),
-    )?;
-    let mut lines = Vec::new();
-    match injection.filter(|i| !i.items.is_empty()) {
-        Some(i) => {
-            // One query for all of them: kind, status and title are enough.
-            let ids: Vec<String> = i.items.iter().map(|(id, _)| id.to_string()).collect();
-            let mut rows: HashMap<i64, (String, String, String)> = HashMap::new();
-            let mut stmt = conn.prepare(&format!(
-                "SELECT id, kind, status, title FROM memory WHERE id IN ({})",
-                ids.join(",")
-            ))?;
-            for row in stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))? {
-                let (id, rest) = row?;
-                rows.insert(id, rest);
-            }
-            let (mut rules, mut suspect, mut first) = (0, 0, Vec::new());
-            for (id, _) in &i.items {
-                if let Some((kind, status, title)) = rows.get(id) {
-                    rules += usize::from(kind == "rule");
-                    suspect += usize::from(status == "suspect");
-                    if first.len() < BANNER_TITLES {
-                        first.push(format!("  · #{id} {}", clip(title, 70)));
-                    }
-                }
-            }
-            let mut detail = vec![plural(rules, "rule", "rules")];
-            if suspect > 0 {
-                detail.push(format!("{suspect} suspect"));
-            }
-            detail.push(format!("~{} tokens", i.total_tokens));
-            lines.push(format!(
-                "Muistio: {} of {kept} loaded into this session ({}), first:",
-                plural(i.items.len(), "memory", "memories"),
-                detail.join(", ")
-            ));
-            lines.extend(first);
-        }
-        None => lines.push(format!(
-            "Muistio: none of {kept} memories matched this start"
-        )),
-    }
-    let pending: i64 = conn.query_row(
-        "SELECT count(*) FROM suggestion WHERE status = 'pending'",
-        [],
-        |r| r.get(0),
-    )?;
-    if pending > 0 {
-        lines.push(format!(
-            "  {} for you to approve or reject: `muistio suggestions`{}",
-            plural(pending as usize, "suggestion waits", "suggestions wait"),
-            if panel.is_some() {
-                ", or the panel"
-            } else {
-                ""
-            }
-        ));
-    }
-    let suspect: i64 = conn.query_row(
-        "SELECT count(*) FROM memory WHERE status = 'suspect'",
-        [],
-        |r| r.get(0),
-    )?;
-    if suspect > 0 {
-        lines.push(format!(
-            "  {} changed since written: `muistio list --suspect`",
-            plural(suspect as usize, "memory's source", "memories' sources")
-        ));
-    }
-    if !recent.is_empty() {
-        lines.push(format!(
-            "  {} here (`muistio worklog`):",
-            if recent.len() == 1 {
-                "last session".to_string()
-            } else {
-                format!("last {} sessions", recent.len())
-            }
-        ));
-        for w in recent {
-            lines.push(format!("    {}", worklog::render(w, 3, 1)));
-        }
-    }
-    if let Some(url) = panel {
-        lines.push(format!("  panel: {url}"));
-    }
-    Ok(lines.join("\n"))
 }
 
 /// SessionStart sources after which the model no longer has earlier
@@ -417,12 +303,12 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
                     Some(&project),
                     LAST_SESSION_DAYS,
                     None,
-                    BANNER_SESSIONS + 1,
+                    crate::banner::SESSIONS + 1,
                 )
                 .map(|list| {
                     list.into_iter()
                         .filter(|w| w.session_id != session)
-                        .take(BANNER_SESSIONS)
+                        .take(crate::banner::SESSIONS)
                         .collect()
                 })
                 .unwrap_or_else(|e| {
@@ -464,13 +350,20 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
                 && injecting
                 && has_memories(&store)
             {
-                banner(&store, injection.as_ref(), &recent_work, panel.as_deref())
-                    .map(Some)
-                    .unwrap_or_else(|e| {
-                        // The panel's link still reaches the user.
-                        log_line(&format!("banner: {e:#}"));
-                        panel_line()
-                    })
+                crate::banner::render(
+                    &store,
+                    injection.as_ref(),
+                    &recent_work,
+                    panel.as_deref(),
+                    &project,
+                    crate::banner::colour_wanted(),
+                )
+                .map(Some)
+                .unwrap_or_else(|e| {
+                    // The panel's link still reaches the user.
+                    log_line(&format!("banner: {e:#}"));
+                    panel_line()
+                })
             } else {
                 panel_line()
             };
@@ -585,7 +478,9 @@ fn run(
         let mut answers = Vec::new();
         for (internal, call) in agents::calls(agent, event, &value) {
             let input: HookInput = serde_json::from_value(call)?;
-            if let Some(a) = handle(internal, &input, &db_path)? {
+            if let Some(mut a) = handle(internal, &input, &db_path)? {
+                // Only Claude Code shows colour; others would print the codes.
+                crate::banner::uncolour_answer(&mut a);
                 answers.push(a);
             }
         }
@@ -657,6 +552,11 @@ pub fn main(
 
 #[cfg(test)]
 mod tests {
+    /// The note without its colours.
+    fn plain(s: &str) -> String {
+        crate::banner::strip_colour(s)
+    }
+
     use super::*;
 
     #[test]
@@ -938,7 +838,7 @@ mod tests {
             source: Some("startup".into()),
             ..HookInput::default()
         };
-        let message = |out: &Value| out["systemMessage"].as_str().unwrap().to_string();
+        let message = |out: &Value| plain(out["systemMessage"].as_str().unwrap());
         let out = handle("SessionStart", &input, &db).unwrap().unwrap();
         assert!(!message(&out).contains("panel"), "no panel running");
 
@@ -947,7 +847,7 @@ mod tests {
         let published = panel.publish(&db).unwrap();
         std::thread::spawn(move || panel.run());
         let out = handle("SessionStart", &input, &db).unwrap().unwrap();
-        assert!(message(&out).contains(&format!("panel: {url}")));
+        assert!(message(&out).contains(&format!("Panel  {url}")));
         let token = url.rsplit("#t=").next().unwrap();
         let context = out["hookSpecificOutput"]["additionalContext"]
             .as_str()
@@ -1026,21 +926,35 @@ mod tests {
             ..HookInput::default()
         };
         let out = handle("SessionStart", &input, &db).unwrap().unwrap();
-        let shown = out["systemMessage"].as_str().unwrap();
-        let titles = shown.lines().filter(|l| l.starts_with("  · #")).count();
-        assert_eq!(titles, BANNER_TITLES.min(12), "{shown}");
-        assert!(
-            shown.contains(&format!("last {BANNER_SESSIONS} sessions here")),
+        let shown = plain(out["systemMessage"].as_str().unwrap());
+        let section = |name: &str| -> usize {
+            shown
+                .lines()
+                .skip_while(|l| !l.starts_with(name))
+                .skip(1)
+                .take_while(|l| l.starts_with("  "))
+                .filter(|l| !l.trim_start().starts_with('+'))
+                .count()
+        };
+        assert_eq!(
+            section("Given to Claude"),
+            crate::banner::TITLES.min(12),
             "{shown}"
         );
-        let listed = shown
-            .lines()
-            .filter(|l| l.contains(" UTC: edited "))
-            .count();
-        assert_eq!(listed, BANNER_SESSIONS, "{shown}");
+        assert!(shown.contains("+4 more"), "{shown}");
+        assert_eq!(
+            section("Recent work here"),
+            crate::banner::SESSIONS,
+            "{shown}"
+        );
         assert!(
             !shown.contains("mine.rs"),
             "this session is not a past one: {shown}"
+        );
+        assert_eq!(
+            section("Remembered lately"),
+            crate::banner::LATELY,
+            "{shown}"
         );
         let context = out["hookSpecificOutput"]["additionalContext"]
             .as_str()
@@ -1083,21 +997,37 @@ mod tests {
         let out = handle("SessionStart", &input("startup"), &db)
             .unwrap()
             .unwrap();
-        let shown = out["systemMessage"].as_str().unwrap();
+        let shown = plain(out["systemMessage"].as_str().unwrap());
         assert!(
-            shown.starts_with("Muistio: 1 memory of 1 loaded into this session (1 rule, ~"),
+            shown.starts_with('\n'),
+            "the first line is left to Claude Code's prefix"
+        );
+        assert!(
+            shown
+                .lines()
+                .nth(2)
+                .unwrap()
+                .contains("1 of 1 memory given to Claude  · 1 rule · ~"),
             "{shown}"
         );
         assert!(
             shown.contains(&format!("#{id} Always run the linter")),
             "{shown}"
         );
-        assert!(shown.contains("1 suggestion waits"), "{shown}");
+        assert!(
+            shown.contains("1 suggestion waits for your yes or no"),
+            "{shown}"
+        );
+        assert_eq!(
+            out["systemMessage"].as_str().unwrap().contains("\x1b["),
+            crate::banner::colour_wanted(),
+            "in colour unless NO_COLOR"
+        );
         let context = out["hookSpecificOutput"]["additionalContext"]
             .as_str()
             .unwrap();
         assert!(
-            !context.contains("loaded into this session"),
+            !context.contains("given to Claude"),
             "the note is the user's, not the model's"
         );
         // A subagent's start is not the user's session.

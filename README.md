@@ -123,24 +123,30 @@ Memories belong to the current project (the nearest directory with `.git`) unles
 
 ### Claude Code
 
-`muistio install` sets up the four hooks and the MCP server. `integrations/claude-code/` is the same as a plugin: `hooks/hooks.json` wires the four hooks, `.mcp.json` the MCP server; both expect `muistio` on `PATH`.
+`muistio install` sets up the four hooks and the MCP server. `integrations/claude-code/` is the same as a plugin: `hooks/hooks.json` wires the four hooks, `.mcp.json` the MCP server; both expect `muistio` on `PATH`. The repository is also a plugin marketplace: `claude plugin marketplace add muistio-dev/muistio`, then `claude plugin install muistio@muistio` (run `muistio uninstall` first if `muistio install` set the hooks up, or they run twice).
 
 - **SessionStart** injects the owner's top rules and decisions, and the facts they indexed, as one line each (default budget 1 500 tokens).
-  It also shows *you* (never the model) a note on a new session or after `/clear`: how many memories the session was given and the first eight of them, suggestions waiting for your approval, memories whose source changed, the last five sessions with edits in this project (files and the newest commit of each), and the panel's link. For example:
+  It also shows *you* (never the model) a note on a new session or after `/clear`, drawn in the colours of the Finnish flag with a small flag mark: how many memories the session was given and the first eight of them (a marker for each kind, ▲ for a changed source), what waits for you (suggestions, changed sources), recent work here (the last five sessions with edits in this project: the newest commit's subject, then its files), memories written in the last seven days, and the panel's link. Times are in this machine's time zone. For example, without its colours:
   ```
-  Muistio: 9 memories of 140 loaded into this session (6 rules, ~610 tokens), first:
-    · #12 Money is stored as integer cents, never as floats
-    · #4 Deploy to staging first; production only after the smoke tests pass
-    · #31 Lint must report zero warnings before merge
+  ░░░██░░░░░  muistio  ·  billing-api
+  ██████████  9 of 140 memories given to Claude  · 6 rules, 3 facts · ~610 tokens
+  ░░░██░░░░░  02.03.2026 16:10
+
+  Given to Claude
+    ■    #12 Money is stored as integer cents, never as floats
+    ■     #4 Deploy to staging first; production only after the smoke tests pass
     ...
-    2 suggestions wait for you to approve or reject: `muistio suggestions`, or the panel
-    last 3 sessions here (`muistio worklog`):
-      2026-03-02 14:10 UTC: edited src/billing.rs, src/money.rs (+3 more); commits: 4f2a9c1 Store amounts as cents (+1 more)
-      2026-03-01 09:45 UTC: edited docs/deploy.md
-      2026-02-27 16:02 UTC: edited src/lint.rs, Cargo.toml
-    panel: http://127.0.0.1:37780/#t=…
+
+  Waiting for you
+    ● 2 suggestions wait for your yes or no  `muistio suggestions`, or the panel
+
+  Recent work here  `muistio worklog`
+    02.03. 16:10  Store amounts as cents  4f2a9c1 +1 · money.rs, billing.rs +3
+    01.03. 11:45  edited deploy.md
+
+  Panel  http://127.0.0.1:37780/#t=…
   ```
-  A resumed or compacted session goes on without it, and an empty store shows nothing. `MUISTIO_BANNER=0` turns it off, the panel's link included (as does `MUISTIO_BUDGET_SESSIONSTART=0`, with the injection). The model still gets only one line, about the last session.
+  A resumed or compacted session goes on without it, and an empty store shows nothing. Colour goes to Claude Code only (other agents get the same note without it); `NO_COLOR` or `MUISTIO_BANNER=plain` leaves it out. `MUISTIO_BANNER=0` turns it off, the panel's link included (as does `MUISTIO_BUDGET_SESSIONSTART=0`, with the injection). The model still gets only one line, about the last session.
 
   When no panel runs for the default store, session start begins `muistio serve` in the background (detached, holding none of the hook's handles, so the session does not wait for it) and shows its link, which stays the same from launch to launch. `MUISTIO_PANEL=0` turns this off; `MUISTIO_PANEL=1` turns it on for a store given with `--db` or `$MUISTIO_DB`, which otherwise never starts one by itself.
 - **UserPromptSubmit** injects memories relevant to the prompt (600 tokens, relevance threshold 3.0), each at most once per context.

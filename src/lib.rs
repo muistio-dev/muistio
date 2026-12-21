@@ -6,6 +6,7 @@
 
 pub mod agents;
 pub mod anchor;
+pub mod banner;
 pub mod budget;
 pub mod cjk;
 pub mod claude_mem;

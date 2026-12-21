@@ -1,0 +1,17 @@
+{
+  "name": "muistio",
+  "owner": {
+    "name": "Muistio"
+  },
+  "metadata": {
+    "description": "Muistio: one memory for all your coding agents"
+  },
+  "plugins": [
+    {
+      "name": "muistio",
+      "version": "0.1.0",
+      "source": "./integrations/claude-code",
+      "description": "Anchored, budgeted memory for Claude Code: notes that know when their source changed. Requires `muistio` on PATH."
+    }
+  ]
+}
