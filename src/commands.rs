@@ -683,8 +683,43 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Serve { port, open } => {
-            let mut panel = crate::serve::Panel::bind(&db_path, port)?;
+        Command::Serve {
+            port,
+            open,
+            stop,
+            new_token,
+        } => {
+            if stop {
+                if crate::serve::stop(&db_path)? {
+                    writeln!(out, "Muistio panel stopped")?;
+                } else {
+                    writeln!(out, "no Muistio panel runs for this store")?;
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            if new_token {
+                if crate::serve::live_url(&db_path).is_some() {
+                    bail!("stop the running panel first: `muistio serve --stop`");
+                }
+                crate::serve::panel_token(&db_path, true)?;
+            }
+            let mut panel = match crate::serve::Panel::bind(&db_path, port) {
+                Ok(p) => p,
+                Err(e) => {
+                    // The address is taken: by this store's own panel (say
+                    // one a session start began), or by another program.
+                    if let Some(url) = crate::serve::live_url(&db_path) {
+                        writeln!(out, "Muistio panel already runs: {url}")?;
+                        if open && !open_in_browser(&url) {
+                            writeln!(out, "could not open a browser; open the address yourself")?;
+                        }
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    return Err(e.context(format!(
+                        "port {port} is in use by another program; choose one with --port"
+                    )));
+                }
+            };
             let url = panel.url();
             // Lets the session-start hook show the link; removed on exit.
             let _published = panel.publish(&db_path)?;
@@ -695,7 +730,7 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<ExitCode> {
             // (`muistio serve | head -1`), and the panel must go on.
             let _ = writeln!(
                 out,
-                "Only this machine can reach it; the link carries this launch's access token. Ctrl+C stops it."
+                "Only this machine can reach it; the link carries its access token (the same every launch; `--new-token` changes it). Ctrl+C or `muistio serve --stop` stops it."
             )
             .and_then(|()| out.flush());
             if open && !open_in_browser(&url) {

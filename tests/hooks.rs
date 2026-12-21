@@ -31,6 +31,9 @@ impl Env {
         cmd.arg("--db").arg(&self.db);
         cmd.env("MUISTIO_LOG", &self.log);
         cmd.current_dir(&self.project);
+        // A test store never starts a panel unless the test asks.
+        cmd.env_remove("MUISTIO_PANEL");
+        cmd.env_remove("MUISTIO_PANEL_PORT");
         for v in ["SESSIONSTART", "USERPROMPTSUBMIT", "PRETOOLUSE"] {
             cmd.env_remove(format!("MUISTIO_BUDGET_{v}"));
             cmd.env_remove(format!("MUISTIO_THRESHOLD_{v}"));
@@ -339,4 +342,92 @@ fn sample_plugin_hooks_file_matches_the_events_we_handle() {
             .unwrap();
         assert_eq!(cmd, format!("muistio hook {event}"));
     }
+}
+
+/// A session start with no panel running begins one in the background and
+/// shows its link, and the hook returns at once: the panel must not hold
+/// the pipes the agent reads the hook's answer from (on Windows, inherited
+/// handles would make the agent wait until the panel exits).
+#[test]
+fn session_start_starts_a_panel_and_does_not_wait_for_it() {
+    let env = Env::new();
+    env.remember(&["-k", "rule", "-t", "Always run the linter", "--global"]);
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let input = json!({
+        "session_id": "s1",
+        "cwd": env.project.to_string_lossy(),
+        "hook_event_name": "SessionStart",
+        "source": "startup",
+    })
+    .to_string();
+    // Read the hook's answer to its end on a thread: if the panel held the
+    // pipe, the read would never end, so wait a bounded time and fail.
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("muistio"))
+        .arg("--db")
+        .arg(&env.db)
+        .env("MUISTIO_LOG", &env.log)
+        .current_dir(&env.project)
+        .env("MUISTIO_PANEL", "on")
+        .env("MUISTIO_PANEL_PORT", port.to_string())
+        .args(["hook", "SessionStart"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+    }
+    let mut stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        let _ = tx.send(text);
+    });
+    let answer = rx.recv_timeout(std::time::Duration::from_secs(15));
+    let _ = child.wait();
+    // Stop it before any assertion can fail and leave it running.
+    let stopped = env.cmd().args(["serve", "--stop"]).output().unwrap();
+    let text = answer.expect("the hook's output never ended: the panel holds its pipe");
+    let v: Value = serde_json::from_str(text.trim()).unwrap();
+    let shown = v["systemMessage"].as_str().unwrap();
+    let link = format!("http://127.0.0.1:{port}/#t=");
+    assert!(shown.contains(&link), "{shown}");
+    let context = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(!context.contains(&link), "the link never reaches the model");
+    assert!(
+        String::from_utf8_lossy(&stopped.stdout).contains("stopped"),
+        "{stopped:?}"
+    );
+    // Stopped: the next start begins a new one only when asked, and a
+    // store given with --db is not asked by default.
+    let again = env.hook_raw("SessionStart", &input);
+    assert!(!again.contains(&link), "{again}");
+
+    // `MUISTIO_BANNER=0`: the panel still starts, but nothing is shown.
+    let quiet = env
+        .cmd()
+        .env("MUISTIO_PANEL", "on")
+        .env("MUISTIO_PANEL_PORT", port.to_string())
+        .env("MUISTIO_BANNER", "0")
+        .args(["hook", "SessionStart"])
+        .write_stdin(input.clone())
+        .timeout(std::time::Duration::from_secs(20))
+        .output()
+        .unwrap();
+    let stopped = env.cmd().args(["serve", "--stop"]).output().unwrap();
+    let quiet = String::from_utf8(quiet.stdout).unwrap();
+    assert!(!quiet.contains("systemMessage"), "{quiet}");
+    assert!(
+        String::from_utf8_lossy(&stopped.stdout).contains("stopped"),
+        "it did start: {stopped:?}"
+    );
 }

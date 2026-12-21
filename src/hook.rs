@@ -12,11 +12,12 @@
 //!   to the user (only to the user: the model does not see it). No output
 //!   means "nothing to add".
 //!
-//! A new session (or `/clear`) shows the user a short note in
-//! `systemMessage`: what Claude was given, what waits for the user, and,
-//! when `muistio serve` is running for the store, the panel's link. The
-//! link carries the panel's access token, so it never goes into the
-//! model's context.
+//! A new session (or `/clear`) shows the user a note in `systemMessage`:
+//! what Claude was given, what waits for the user, the last sessions with
+//! edits in this project, and the panel's link. When no panel runs for the
+//! default store, session start begins one in the background
+//! ([`crate::serve::autostart`]). The link carries the panel's access
+//! token, so it never goes into the model's context.
 //!
 //! This module is the only place that knows that contract.
 //!
@@ -123,7 +124,10 @@ fn has_memories(store: &Store) -> bool {
 }
 
 /// How many of the memories given to Claude the user's note names.
-const BANNER_TITLES: usize = 3;
+const BANNER_TITLES: usize = 8;
+
+/// How many recent sessions with edits here the user's note lists.
+const BANNER_SESSIONS: usize = 5;
 
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
@@ -131,13 +135,13 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 
 /// The note the user sees when a session starts (in `systemMessage`, never
 /// in the model's context): what the session was given from the store, what
-/// waits for the user, the last session here, and the panel's link. A few
-/// lines: the figures come from the injection itself, so the note cannot
-/// disagree with what Claude got.
+/// waits for the user, the recent sessions with edits here (newest first),
+/// and the panel's link. The figures come from the injection itself, so the
+/// note cannot disagree with what Claude got.
 fn banner(
     store: &Store,
     injection: Option<&inject::Injection>,
-    last: Option<&worklog::SessionWork>,
+    recent: &[worklog::SessionWork],
     panel: Option<&str>,
 ) -> Result<String> {
     let conn = store.connection();
@@ -213,20 +217,18 @@ fn banner(
             plural(suspect as usize, "memory's source", "memories' sources")
         ));
     }
-    if let Some(w) = last {
-        let mut line = format!(
-            "  last session here {} UTC: {}",
-            worklog::short_time(&w.ended_at),
-            plural(w.files.len(), "file edited", "files edited")
-        );
-        if !w.commits.is_empty() {
-            line.push_str(&format!(
-                ", {}",
-                plural(w.commits.len(), "commit", "commits")
-            ));
+    if !recent.is_empty() {
+        lines.push(format!(
+            "  {} here (`muistio worklog`):",
+            if recent.len() == 1 {
+                "last session".to_string()
+            } else {
+                format!("last {} sessions", recent.len())
+            }
+        ));
+        for w in recent {
+            lines.push(format!("    {}", worklog::render(w, 3, 1)));
         }
-        line.push_str(" (`muistio worklog`)");
-        lines.push(line);
     }
     if let Some(url) = panel {
         lines.push(format!("  panel: {url}"));
@@ -395,21 +397,41 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
                 // A busy store is pruned at a later session start.
                 log_line(&format!("prune log: {e:#}"));
             }
+            let users_session = input.agent_id.as_deref().is_none_or(str::is_empty);
             let panel = (event == "SessionStart")
-                .then(|| crate::serve::live_url(db_path))
+                .then(|| {
+                    crate::serve::live_url(db_path).or_else(|| {
+                        // Not from a test build: a test must not leave a
+                        // panel behind.
+                        (users_session && !cfg!(test) && crate::serve::autostart_wanted(db_path))
+                            .then(|| crate::serve::autostart(db_path))
+                            .flatten()
+                    })
+                })
                 .flatten();
             // A resumed transcript already has the line.
             let resumed = input.source.as_deref() == Some("resume");
-            let last_work = match trigger {
-                Trigger::SessionStart if work_log_enabled() && !resumed => {
-                    worklog::last_session(&store, &project, session, LAST_SESSION_DAYS)
-                        .unwrap_or_else(|e| {
-                            log_line(&format!("work log: {e:#}"));
-                            None
-                        })
-                }
-                _ => None,
+            let recent_work: Vec<worklog::SessionWork> = match trigger {
+                Trigger::SessionStart if work_log_enabled() && !resumed => worklog::sessions(
+                    &store,
+                    Some(&project),
+                    LAST_SESSION_DAYS,
+                    None,
+                    BANNER_SESSIONS + 1,
+                )
+                .map(|list| {
+                    list.into_iter()
+                        .filter(|w| w.session_id != session)
+                        .take(BANNER_SESSIONS)
+                        .collect()
+                })
+                .unwrap_or_else(|e| {
+                    log_line(&format!("work log: {e:#}"));
+                    Vec::new()
+                }),
+                _ => Vec::new(),
             };
+            let last_work = recent_work.first().cloned();
             let mut policy = Policy::from_env(trigger);
             let injecting = policy.budget > 0;
             let mut injection = None;
@@ -427,7 +449,14 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
                 injection =
                     inject::build(&store, trigger, &project, &context, julian_now(), &policy)?;
             }
-            let panel_line = || panel.as_deref().map(|u| format!("Muistio panel: {u}"));
+            // `MUISTIO_BANNER=0` silences the link too: with the panel
+            // started at every session, it would show at every start.
+            let panel_line = || {
+                panel
+                    .as_deref()
+                    .filter(|_| banner_enabled())
+                    .map(|u| format!("Muistio panel: {u}"))
+            };
             // Budget 0 turns session start off, note included; an empty
             // store has nothing to tell (the panel's link still shows).
             let message = if event == "SessionStart"
@@ -435,18 +464,13 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
                 && injecting
                 && has_memories(&store)
             {
-                banner(
-                    &store,
-                    injection.as_ref(),
-                    last_work.as_ref(),
-                    panel.as_deref(),
-                )
-                .map(Some)
-                .unwrap_or_else(|e| {
-                    // The panel's link still reaches the user.
-                    log_line(&format!("banner: {e:#}"));
-                    panel_line()
-                })
+                banner(&store, injection.as_ref(), &recent_work, panel.as_deref())
+                    .map(Some)
+                    .unwrap_or_else(|e| {
+                        // The panel's link still reaches the user.
+                        log_line(&format!("banner: {e:#}"));
+                        panel_line()
+                    })
             } else {
                 panel_line()
             };
@@ -949,6 +973,81 @@ mod tests {
         assert!(
             out.is_none_or(|o| o.get("systemMessage").is_none()),
             "no note on resume"
+        );
+    }
+
+    #[test]
+    fn a_new_session_lists_the_recent_sessions_here_for_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        let db = dir.path().join("m.db");
+        let store = Store::open(&db).unwrap();
+        for i in 0..12 {
+            gate::write(
+                &store,
+                &NewMemory {
+                    kind: Kind::Rule,
+                    title: format!("House rule number {i}"),
+                    body: format!("House rule number {i}, every time."),
+                    project: None,
+                    anchors: Vec::new(),
+                    source_key: None,
+                    aliases: Vec::new(),
+                },
+                gate::Approval::Explicit,
+            )
+            .unwrap();
+        }
+        for i in 0..7 {
+            let file = proj.join(format!("file{i}.rs"));
+            worklog::record_edit(
+                &store,
+                &format!("old{i}"),
+                &proj,
+                &file.to_string_lossy(),
+                "Edit",
+            )
+            .unwrap();
+        }
+        worklog::record_edit(
+            &store,
+            "now",
+            &proj,
+            &proj.join("mine.rs").to_string_lossy(),
+            "Edit",
+        )
+        .unwrap();
+        drop(store);
+        let input = HookInput {
+            session_id: Some("now".into()),
+            cwd: Some(proj.to_string_lossy().to_string()),
+            source: Some("startup".into()),
+            ..HookInput::default()
+        };
+        let out = handle("SessionStart", &input, &db).unwrap().unwrap();
+        let shown = out["systemMessage"].as_str().unwrap();
+        let titles = shown.lines().filter(|l| l.starts_with("  · #")).count();
+        assert_eq!(titles, BANNER_TITLES.min(12), "{shown}");
+        assert!(
+            shown.contains(&format!("last {BANNER_SESSIONS} sessions here")),
+            "{shown}"
+        );
+        let listed = shown
+            .lines()
+            .filter(|l| l.contains(" UTC: edited "))
+            .count();
+        assert_eq!(listed, BANNER_SESSIONS, "{shown}");
+        assert!(
+            !shown.contains("mine.rs"),
+            "this session is not a past one: {shown}"
+        );
+        let context = out["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            context.matches(" UTC: edited ").count() <= 1,
+            "the model still gets one line about the last session"
         );
     }
 

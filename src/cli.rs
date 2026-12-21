@@ -246,15 +246,23 @@ pub enum Command {
     },
     /// The store as a live page on this machine (127.0.0.1 only): the view
     /// page, refreshed as hooks write, with lesson suggestions to approve or
-    /// reject and memories to retire. Prints the address to open, with a new
-    /// access token each launch; stop it with Ctrl+C
+    /// reject and memories to retire. Prints the address to open, the same
+    /// every launch (port 37780, a kept access token); a new Claude Code
+    /// session starts it in the background when none runs
+    /// (`MUISTIO_PANEL=0` turns that off). Stop it with Ctrl+C or `--stop`
     Serve {
-        /// Port to listen on (default: any free port).
-        #[arg(long, default_value_t = 0)]
+        /// Port to listen on (default 37780; 0: any free port).
+        #[arg(long, default_value_t = crate::serve::DEFAULT_PORT)]
         port: u16,
         /// Open it in the default browser.
         #[arg(long)]
         open: bool,
+        /// Stop the panel running for this store, and start none.
+        #[arg(long, conflicts_with_all = ["open", "new_token"])]
+        stop: bool,
+        /// Make a new access token: links given out before stop working.
+        #[arg(long)]
+        new_token: bool,
     },
     /// Write the whole store as one self-contained HTML page (no server):
     /// memories with search and filters, usage, and the work log.

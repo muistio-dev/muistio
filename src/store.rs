@@ -381,6 +381,11 @@ const MIGRATIONS: &[&str] = &[
 
 /// Sessions whose last injection is older than this many days are folded
 /// into `injection_summary` and leave the injection log.
+/// The schema version this build knows.
+pub fn build_schema() -> usize {
+    MIGRATIONS.len()
+}
+
 pub const LOG_KEEP_DAYS: f64 = 90.0;
 
 /// The `source_hash` of a memory with a source key that came by sync and
