@@ -167,13 +167,32 @@ pub fn main_worktree(dir: &Path) -> Option<PathBuf> {
     let gitdir = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
     let gitdir = dir.join(gitdir);
     let common = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
-    let common = gitdir.join(common.trim());
-    let common = std::fs::canonicalize(&common).unwrap_or(common);
+    // Resolved by text, as `normalize_path` resolves the session's folder:
+    // canonicalizing here would follow symlinks (macOS `/var` is
+    // `/private/var`) and expand Windows short names (`RUNNER~1`), so the
+    // same repository would get a different project id from a worktree
+    // than from its main checkout.
+    let common = lexical(&gitdir.join(common.trim()));
     if common.file_name()? != ".git" {
         return None;
     }
     let root = common.parent()?.to_path_buf();
     Some(root)
+}
+
+/// `path` with `.` and `..` resolved by text, without asking the file system.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// The git repository root containing `path` (a file or directory), if any.
@@ -277,6 +296,26 @@ mod tests {
         assert_eq!(detect_project(&bare_wt), normalize_path(&bare_wt, &bare_wt));
         assert_eq!(detect_project(&sub), normalize_path(&sub, &sub));
         assert_eq!(detect_project(&main), normalize_path(&main, &main));
+    }
+
+    /// Reached through a symlink (as macOS reaches `/var` through
+    /// `/private/var`), a worktree still names its main checkout by the
+    /// path the session used, not the symlink's target.
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_reached_through_a_symlink_keeps_the_path_it_was_given() {
+        let real = tempfile::tempdir().unwrap();
+        let links = tempfile::tempdir().unwrap();
+        let link = links.path().join("via");
+        std::os::unix::fs::symlink(real.path(), &link).unwrap();
+        let main = link.join("app");
+        let wt_git = main.join(".git").join("worktrees").join("feature");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        let wt = link.join("app-feature");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+        assert_eq!(detect_project(&wt), normalize_path(&main, &wt));
     }
 
     #[test]
