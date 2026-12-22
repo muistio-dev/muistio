@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 
-use crate::inject::{Injection, clip};
+use crate::inject::Injection;
 use crate::model::{Anchor, AnchorKind};
 use crate::store::Store;
 use crate::worklog::SessionWork;
@@ -296,7 +296,7 @@ fn memory_line(
     let (title, source) = match source {
         Some(s) => {
             let s = clip(s, 32);
-            let room = width.saturating_sub(s.chars().count() + 4).max(40);
+            let room = width.saturating_sub(cells(&s) + 4).max(40);
             (clip(title, room), format!("  {}", p.dim(&format!("↳ {s}"))))
         }
         None => (clip(title, width), String::new()),
@@ -306,6 +306,66 @@ fn memory_line(
         marker(p, kind, status),
         p.dim(id)
     )
+}
+
+/// Characters that take two cells in a terminal: East Asian wide and
+/// full-width letters. Emoji are left out of titles instead
+/// ([`without_emoji`]): terminals disagree on their width.
+fn is_wide(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF | 0xA000..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6
+        | 0x20000..=0x2FFFD | 0x30000..=0x3FFFD)
+}
+
+/// How many terminal cells `s` takes.
+fn cells(s: &str) -> usize {
+    s.chars().map(|c| if is_wide(c) { 2 } else { 1 }).sum()
+}
+
+/// Emoji drawn as pictures (Emoji_Presentation, and anything made so by
+/// U+FE0F), and the joiners between them: a terminal may give one two
+/// cells or one, so a line holding one ends out of line with the rest.
+fn is_emoji(c: char) -> bool {
+    matches!(c as u32,
+        0x1F000..=0x1FAFF | 0xFE0F | 0x200D | 0x20E3
+        | 0x231A..=0x231B | 0x23E9..=0x23EC | 0x23F0 | 0x23F3 | 0x25FD..=0x25FE
+        | 0x2614..=0x2615 | 0x2648..=0x2653 | 0x267F | 0x2693 | 0x26A1
+        | 0x26AA..=0x26AB | 0x26BD..=0x26BE | 0x26C4..=0x26C5 | 0x26CE | 0x26D4
+        | 0x26EA | 0x26F2..=0x26F3 | 0x26F5 | 0x26FA | 0x26FD | 0x2705
+        | 0x270A..=0x270B | 0x2728 | 0x274C | 0x274E | 0x2753..=0x2755 | 0x2757
+        | 0x2795..=0x2797 | 0x27B0 | 0x27BF | 0x2B1B..=0x2B1C | 0x2B50 | 0x2B55)
+}
+
+/// `s` without emoji, as one line.
+fn without_emoji(s: &str) -> String {
+    s.chars()
+        .filter(|c| !is_emoji(*c))
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `s` as one line, without emoji, in at most `max` terminal cells, cut
+/// with `…`.
+fn clip(s: &str, max: usize) -> String {
+    let line = without_emoji(s);
+    if cells(&line) <= max {
+        return line;
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in line.chars() {
+        let w = if is_wide(c) { 2 } else { 1 };
+        if used + w > max.saturating_sub(1) {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    format!("{}…", out.trim_end())
 }
 
 /// The last part of a project path, for the header.
@@ -328,15 +388,29 @@ pub enum Layout {
     Card,
 }
 
+/// How the note is drawn, and for whom.
+#[derive(Debug, Clone, Copy)]
+pub struct Look<'a> {
+    /// ANSI colour, or plain text.
+    pub colour: bool,
+    pub layout: Layout,
+    /// The agent the memories went to, as its users know it ("Claude").
+    pub agent: &'a str,
+}
+
 pub fn render(
     store: &Store,
     injection: Option<&Injection>,
     recent: &[SessionWork],
     panel: Option<&str>,
     project: &str,
-    colour: bool,
-    layout: Layout,
+    look: Look<'_>,
 ) -> Result<String> {
+    let Look {
+        colour,
+        layout,
+        agent,
+    } = look;
     let p = Paint { on: colour };
     let conn = store.connection();
     let kept: i64 = conn.query_row(
@@ -391,7 +465,7 @@ pub fn render(
                 })
                 .collect();
             format!(
-                "{} of {} given to Claude  {}",
+                "{} of {} given to {agent}  {}",
                 p.white(&i.items.len().to_string()),
                 plural(kept as usize, "memory", "memories"),
                 p.dim(&format!(
@@ -426,7 +500,11 @@ pub fn render(
     // The memories given, kind by marker.
     if let Some(i) = given {
         out.push(String::new());
-        out.push(format!("{}   {}", p.heading("Given to Claude"), legend(&p)));
+        out.push(format!(
+            "{}   {}",
+            p.heading(&format!("Given to {agent}")),
+            legend(&p)
+        ));
         let ids: Vec<i64> = i.items.iter().map(|(id, _)| *id).collect();
         let sources = first_sources(store, &ids)?;
         let mut shown = 0;
@@ -781,6 +859,21 @@ mod tests {
                 assert_ne!(a.split('m').next(), b.split('m').next(), "{a:?} {b:?}");
             }
         }
+    }
+
+    #[test]
+    fn titles_lose_their_emoji_and_wide_letters_count_twice() {
+        assert_eq!(
+            without_emoji("🚨 08.10 user angry ✅ done ⚠️ check"),
+            "08.10 user angry done ⚠ check"
+        );
+        // Shapes the note uses as markers are not emoji.
+        assert_eq!(without_emoji("■ ◆ ● ○ ▲ ✓ ↳"), "■ ◆ ● ○ ▲ ✓ ↳");
+        assert_eq!(cells("税率は"), 6);
+        let cut = clip("税率は八パーセントです", 9);
+        assert_eq!(cut, "税率は八…");
+        assert!(cells(&cut) <= 9, "{cut}");
+        assert_eq!(clip("short", 9), "short");
     }
 
     #[test]

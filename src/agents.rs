@@ -47,6 +47,18 @@ impl FromStr for Agent {
     }
 }
 
+impl Agent {
+    /// The agent's name as its users know it, for text they read.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Agent::Claude => "Claude",
+            Agent::Codex => "Codex",
+            Agent::Gemini => "Gemini",
+            Agent::Cursor => "Cursor",
+        }
+    }
+}
+
 impl fmt::Display for Agent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {

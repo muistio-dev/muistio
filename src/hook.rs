@@ -95,6 +95,28 @@ pub struct HookInput {
     /// framed card, in place of `systemMessage`.
     #[serde(default, rename = "muistio_session_start_card_file")]
     pub card_file: Option<String>,
+    /// The agent the session runs in, as the user knows it ("Codex"):
+    /// set by `muistio hook --agent`, so the note says who was given the
+    /// memories. Claude Code's own input leaves it out.
+    #[serde(default, rename = "muistio_agent")]
+    pub agent_name: Option<String>,
+}
+
+/// Whether the note is drawn in colour: only Claude Code shows it. Other
+/// agents get the plain layout from the start; stripping the colour from
+/// a coloured note would leave the mark as rows of bare half blocks.
+fn colour_wanted(input: &HookInput) -> bool {
+    input.agent_name.is_none() && crate::banner::colour_wanted()
+}
+
+/// Who the note says was given the memories: the agent named in the
+/// input, or Claude.
+fn agent_name(input: &HookInput) -> &str {
+    input
+        .agent_name
+        .as_deref()
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or("Claude")
 }
 
 /// Writes the session-start note where the card mod reads it: the whole
@@ -389,8 +411,11 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
                     &recent_work,
                     panel.as_deref(),
                     &project,
-                    crate::banner::colour_wanted(),
-                    layout,
+                    crate::banner::Look {
+                        colour: colour_wanted(input),
+                        layout,
+                        agent: agent_name(input),
+                    },
                 )
                 .map(|note| match input.card_file.as_deref() {
                     // Drawn by the mod; nothing in `systemMessage`.
@@ -404,8 +429,11 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
                                 &recent_work,
                                 panel.as_deref(),
                                 &project,
-                                crate::banner::colour_wanted(),
-                                crate::banner::Layout::Note,
+                                crate::banner::Look {
+                                    colour: colour_wanted(input),
+                                    layout: crate::banner::Layout::Note,
+                                    agent: agent_name(input),
+                                },
                             )
                             .ok()
                         }
@@ -530,6 +558,10 @@ fn run(
         let value: Value = serde_json::from_str(&raw).context("hook input is not valid JSON")?;
         let mut answers = Vec::new();
         for (internal, call) in agents::calls(agent, event, &value) {
+            let mut call = call;
+            if let Some(o) = call.as_object_mut() {
+                o.insert("muistio_agent".into(), Value::from(agent.display_name()));
+            }
             let input: HookInput = serde_json::from_value(call)?;
             if let Some(mut a) = handle(internal, &input, &db_path)? {
                 // Only Claude Code shows colour; others would print the codes.
@@ -1027,6 +1059,54 @@ mod tests {
             context.matches(" UTC: edited ").count() <= 1,
             "the model still gets one line about the last session"
         );
+    }
+
+    #[test]
+    fn another_agents_note_names_that_agent_not_claude() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("m.db");
+        let store = Store::open(&db).unwrap();
+        gate::write(
+            &store,
+            &NewMemory {
+                kind: Kind::Rule,
+                title: "🚨 Always run the linter".into(),
+                body: "Always run the linter, every time.".into(),
+                project: None,
+                anchors: Vec::new(),
+                source_key: None,
+                aliases: Vec::new(),
+            },
+            gate::Approval::Explicit,
+        )
+        .unwrap();
+        drop(store);
+        let input = json!({
+            "session_id": "codex-1",
+            "cwd": dir.path().to_string_lossy(),
+            "source": "startup",
+            "hook_event_name": "SessionStart",
+        })
+        .to_string();
+        for (agent, name) in [(Agent::Codex, "Codex"), (Agent::Gemini, "Gemini")] {
+            let mut out = Vec::new();
+            run(
+                "SessionStart",
+                agent,
+                Some(&db),
+                &mut input.as_bytes(),
+                &mut out,
+            )
+            .unwrap();
+            let answer: Value = serde_json::from_slice(&out).unwrap();
+            let shown = answer["systemMessage"].as_str().unwrap();
+            assert!(shown.contains(&format!("given to {name}")), "{shown}");
+            assert!(shown.contains(&format!("Given to {name}")), "{shown}");
+            assert!(!shown.contains("Claude"), "{shown}");
+            assert!(!shown.contains('🚨'), "{shown}");
+            // The mark keeps its shape without colour.
+            assert!(shown.contains(" █▀██▀█"), "{shown}");
+        }
     }
 
     #[test]
