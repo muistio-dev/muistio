@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'claude-code/testing'
-import { flag, parseLines } from '../hooks/card.ts'
+import { mark, parseLines } from '../hooks/card.ts'
 
 describe('the note as the card reads it', () => {
   test('colours, bold and dim become runs; escape codes are gone', async () => {
@@ -17,13 +17,23 @@ describe('the note as the card reads it', () => {
   })
 })
 
-describe('the flag', () => {
-  test('keeps the flag proportions, 18 by 11, in half blocks', async () => {
-    const small = flag(1)
+describe('the mark', () => {
+  test('is 18 by 11 pixels in half blocks, doubled at scale 2', async () => {
+    const small = mark(1)
     expect([small.columns, small.rows]).toEqual([18, 6])
-    const large = flag(2)
+    const large = mark(2)
     expect([large.columns, large.rows]).toEqual([36, 11])
     // Three little-endian u32 words a cell.
     expect(atob(small.cells).length).toBe(18 * 6 * 12)
+    // No Finnish flag blue left anywhere in it.
+    const words = new Uint32Array(Uint8Array.from(atob(large.cells), (c) => c.charCodeAt(0)).buffer)
+    expect(words.includes(0x002f6c)).toBe(false)
+    expect(words.includes(0xd2402a)).toBe(true)
+    // No half block is drawn in the terminal's default colour: that shows
+    // as a grey stripe beside the mark.
+    for (let c = 0; c < words.length; c += 3) {
+      if (words[c] === 0x2580) expect(words[c + 1]).not.toBe(0x01000000)
+      if (words[c] === 0x2584) expect(words[c + 1]).not.toBe(0x01000000)
+    }
   })
 })

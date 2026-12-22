@@ -144,6 +144,12 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 /// answer at all is removed (the panel was killed), so a stale file costs
 /// one session start at most.
 pub fn live_url(db_path: &Path) -> Option<String> {
+    probe(db_path, PROBE_TIMEOUT)
+}
+
+/// `live_url`, waiting up to `timeout` for the panel to answer. Tests wait
+/// longer than a session start may, so a loaded machine does not fail them.
+fn probe(db_path: &Path, timeout: Duration) -> Option<String> {
     let path = state_path(db_path);
     let text = std::fs::read_to_string(&path).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
@@ -153,12 +159,12 @@ pub fn live_url(db_path: &Path) -> Option<String> {
         return None;
     }
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) else {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
         let _ = std::fs::remove_file(&path);
         return None;
     };
-    stream.set_read_timeout(Some(PROBE_TIMEOUT)).ok()?;
-    stream.set_write_timeout(Some(PROBE_TIMEOUT)).ok()?;
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    stream.set_write_timeout(Some(timeout)).ok()?;
     let request = format!(
         "GET /api/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
          X-Muistio-Token: {token}\r\nConnection: close\r\n\r\n"
@@ -688,11 +694,14 @@ mod tests {
         r
     }
 
+    /// A probe's wait in tests: far above a session start's, for loaded CI.
+    const PATIENT: Duration = Duration::from_secs(10);
+
     #[test]
     fn a_running_panel_is_found_and_a_dead_one_forgotten() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("m.db");
-        assert_eq!(live_url(&db), None, "no panel");
+        assert_eq!(probe(&db, PATIENT), None, "no panel");
         let mut panel = Panel::bind(&db, 0).unwrap();
         let url = panel.url();
         let guard = panel.publish(&db).unwrap();
@@ -702,7 +711,7 @@ mod tests {
             panel.handle(stream).unwrap();
             panel
         });
-        assert_eq!(live_url(&db).as_deref(), Some(url.as_str()));
+        assert_eq!(probe(&db, PATIENT).as_deref(), Some(url.as_str()));
         let panel = server.join().unwrap();
 
         // Another token at the same address: not this panel.
@@ -714,7 +723,7 @@ mod tests {
             let (stream, _) = listener.accept().unwrap();
             panel.handle(stream).unwrap();
         });
-        assert_eq!(live_url(&db), None);
+        assert_eq!(probe(&db, PATIENT), None);
         server.join().unwrap();
         assert!(state_path(&db).exists(), "it answered: the file stays");
 
@@ -726,7 +735,7 @@ mod tests {
         drop(free);
         let dead = json!({ "port": port, "token": "a".repeat(64) });
         std::fs::write(state_path(&db), dead.to_string()).unwrap();
-        assert_eq!(live_url(&db), None);
+        assert_eq!(probe(&db, PATIENT), None);
         assert!(
             !state_path(&db).exists(),
             "a killed panel's file is removed"

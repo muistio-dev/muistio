@@ -4,8 +4,8 @@
 // would print its note as `systemMessage`, a plain block under
 // "SessionStart:startup says:". This module asks for the note in a file
 // instead (`muistio_session_start_card_file` in the hook's input), and
-// draws it in a framed card titled "muistio", with the Finnish flag beside
-// it. The card is display only: the model and the transcript never read it,
+// draws it in a framed card titled "muistio", with Muistio's mark (a
+// notepad and a red pen, the site's logo) beside it. The card is display only: the model and the transcript never read it,
 // so the panel link's token stays out of both.
 //
 // Where the module cannot draw (another surface, an older Claude Code, a
@@ -19,17 +19,40 @@ const TERMINAL_SURFACE = 'terminal'
 // The first build that draws a placed row (claude-mem draws its card from
 // the same one).
 const MINIMUM_VERSION = [2, 1, 326]
-const SOURCES = ['startup', 'clear']
+// A compaction gives the model its memories again, so the card shows too.
+const SOURCES = ['startup', 'clear', 'compact']
 const SAFE_SESSION_ID = /^[A-Za-z0-9_-]+$/
 // If no hook context row comes to place the card after, place it anyway.
 const PLACE_AFTER_MS = 1500
 
 const TITLE = 'muistio'
 const BLUE = '#5B9BF0'
-const FLAG_BLUE = 0x002f6c
-const FLAG_WHITE = 0xf5f7fa
+// The mark's colours: outline, paper, ruled lines, pen.
+const MARK_COLORS: Record<string, number> = {
+  K: 0x2c4fb8,
+  W: 0xf5f7fa,
+  L: 0x9aa6bf,
+  R: 0xd2402a,
+}
+// Muistio's mark, a notepad with a red pen, 18 by 11 pixels. A dot is the
+// terminal's own background, so the mark reads on dark and light alike.
+const MARK = [
+  '...KKKKKKKKKK.....',
+  '...KWWWWWWWWK.....',
+  '...KWLLLLLLWK.....',
+  '...KWWWWWWWWK.....',
+  '...KWLLLLLLWK.....',
+  '...KWWWWWWWWK.....',
+  '...KWLLLLWWWK..RR.',
+  '...KWWWWWWWWK.RR..',
+  '...KWWWWWWWWKRR...',
+  '...KKKKKKKKKRR....',
+  '...........R......',
+]
 const DEFAULT_COLOR = 0x01000000
 const UPPER_HALF = 0x2580
+const LOWER_HALF = 0x2584
+const SPACE = 0x20
 
 type Run = { text: string; color?: string; isBold: boolean; isDim: boolean }
 type Card = { id: string; lines: Run[][] }
@@ -96,25 +119,39 @@ export function parseLines(text: string): Run[][] {
 }
 
 /**
- * The Finnish flag in half blocks: `scale` 1 is 18 by 11 pixels (the flag's
- * own proportions), 6 rows of the terminal.
+ * Muistio's mark in half blocks: `scale` 1 is 18 by 11 pixels, 6 rows of the
+ * terminal; `scale` 2 doubles each pixel.
  */
-export function flag(scale: number): { columns: number; rows: number; cells: string } {
+export function mark(scale: number): { columns: number; rows: number; cells: string } {
   const width = 18 * scale
   const height = 11 * scale
   const rows = Math.ceil(height / 2)
   const pixel = (x: number, y: number) => {
-    if (y >= height) return DEFAULT_COLOR
-    const cross = (x >= 5 * scale && x < 8 * scale) || (y >= 4 * scale && y < 7 * scale)
-    return cross ? FLAG_BLUE : FLAG_WHITE
+    const at = MARK[Math.floor(y / scale)]?.[Math.floor(x / scale)] ?? '.'
+    return MARK_COLORS[at] ?? DEFAULT_COLOR
   }
   const words = new Uint32Array(width * rows * 3)
   let i = 0
   for (let r = 0; r < rows; r += 1) {
     for (let x = 0; x < width; x += 1) {
-      words[i++] = UPPER_HALF
-      words[i++] = pixel(x, 2 * r)
-      words[i++] = pixel(x, 2 * r + 1)
+      const top = pixel(x, 2 * r)
+      const bottom = pixel(x, 2 * r + 1)
+      // A cell with an empty half draws only the other half on the
+      // terminal's own background: a half block in the default colour would
+      // show as a grey stripe.
+      if (top === DEFAULT_COLOR && bottom === DEFAULT_COLOR) {
+        words[i++] = SPACE
+        words[i++] = DEFAULT_COLOR
+        words[i++] = DEFAULT_COLOR
+      } else if (top === DEFAULT_COLOR) {
+        words[i++] = LOWER_HALF
+        words[i++] = bottom
+        words[i++] = DEFAULT_COLOR
+      } else {
+        words[i++] = UPPER_HALF
+        words[i++] = top
+        words[i++] = bottom
+      }
     }
   }
   const bytes = new Uint8Array(words.buffer)
@@ -243,7 +280,7 @@ export const register: Register = (on) => {
         Box,
         { flexDirection: 'row', columnGap: 3 },
         h(Box, { flexDirection: 'column', minWidth: 0, flexGrow: 1 }, title, lines),
-        h(Box, { flexDirection: 'column', flexShrink: 0, paddingTop: 1 }, h(Raster, { key: 'flag', ...flag(scale) })),
+        h(Box, { flexDirection: 'column', flexShrink: 0, paddingTop: 1 }, h(Raster, { key: 'mark', ...mark(scale) })),
       ),
     ) as RenderElement
   })

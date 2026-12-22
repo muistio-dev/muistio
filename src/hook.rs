@@ -123,17 +123,19 @@ fn banner_enabled() -> bool {
     std::env::var("MUISTIO_BANNER").map_or(true, |v| v != "0")
 }
 
-/// Whether this session start shows the user the note: a new session or
-/// `/clear`. A resumed or compacted session goes on where it was, and the
-/// note would only repeat itself; a subagent is not the user's session. An
-/// agent that names no source gets it.
+/// Whether this session start shows the user the note: a new session,
+/// `/clear`, or a compaction (which also gives the model its memories
+/// again, so the note says what the compacted session now holds). A resumed
+/// session goes on where it was, and the note would only repeat itself; a
+/// subagent is not the user's session. An agent that names no source gets
+/// it.
 fn shows_banner(input: &HookInput) -> bool {
     banner_enabled()
         && input.agent_id.as_deref().is_none_or(str::is_empty)
         && input
             .source
             .as_deref()
-            .is_none_or(|s| matches!(s, "startup" | "clear"))
+            .is_none_or(|s| matches!(s, "startup" | "clear" | "compact"))
 }
 
 fn has_memories(store: &Store) -> bool {
@@ -925,6 +927,17 @@ mod tests {
             out.is_none_or(|o| o.get("systemMessage").is_none()),
             "no note on resume"
         );
+        // Compacted: the model was given its memories again, and the note
+        // says so.
+        let compact = HookInput {
+            source: Some("compact".into()),
+            ..resume
+        };
+        let out = handle("SessionStart", &compact, &db).unwrap().unwrap();
+        assert!(
+            message(&out).contains("given to Claude"),
+            "note after compaction"
+        );
     }
 
     #[test]
@@ -1131,13 +1144,14 @@ mod tests {
         let out = handle("SessionStart", &sub, &db).unwrap();
         assert!(out.is_none_or(|o| o.get("systemMessage").is_none()));
 
-        // `/clear` starts afresh: the note again. Compacting goes on.
-        let out = handle("SessionStart", &input("clear"), &db)
-            .unwrap()
-            .unwrap();
-        assert!(out["systemMessage"].as_str().is_some());
-        let out = handle("SessionStart", &input("compact"), &db).unwrap();
-        assert!(out.is_none_or(|o| o.get("systemMessage").is_none()));
+        // `/clear` starts afresh, and compacting gives the model its
+        // memories again: the note both times.
+        for source in ["clear", "compact"] {
+            let out = handle("SessionStart", &input(source), &db)
+                .unwrap()
+                .unwrap();
+            assert!(out["systemMessage"].as_str().is_some(), "{source}");
+        }
     }
 
     #[test]

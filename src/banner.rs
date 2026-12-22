@@ -1,6 +1,6 @@
 //! The note the user sees when a session starts (`systemMessage`, never in
-//! the model's context), laid out as a small screen in the colours of the
-//! Finnish flag: a flag mark beside the name, then what Claude was given,
+//! the model's context), laid out as a small screen: Muistio's mark (a
+//! notepad and a red pen) beside the name, then what Claude was given,
 //! what waits for the user, recent work here, what was remembered lately,
 //! and the panel's link.
 //!
@@ -39,11 +39,30 @@ struct Paint {
     on: bool,
 }
 
-/// Finnish flag blue (#002F6C) for the flag, and a lighter blue of the same
-/// hue for text, which the flag's own blue is too dark to be read as on a
-/// dark terminal.
-const FLAG_BLUE: (u8, u8, u8) = (0x00, 0x2F, 0x6C);
+/// Blue for headings and links, light enough to read on a dark terminal.
 const TEXT_BLUE: (u8, u8, u8) = (0x5B, 0x9B, 0xF0);
+
+/// Muistio's mark at note size, 10 by 6 pixels: outline (K), paper (W),
+/// ruled lines (L) and the pen (R); a dot is the terminal's background. The
+/// Claude Code card draws a larger one (`integrations/claude-code/hooks/card.ts`).
+const MARK: [&str; 6] = [
+    ".KKKKKK...",
+    ".KWLLWK...",
+    ".KWWWWK...",
+    ".KWLLWK.R.",
+    ".KWWWWKR..",
+    ".KKKKKR...",
+];
+
+fn mark_color(pixel: u8) -> Option<(u8, u8, u8)> {
+    match pixel {
+        b'K' => Some((0x2C, 0x4F, 0xB8)),
+        b'W' => Some((0xF5, 0xF7, 0xFA)),
+        b'L' => Some((0x9A, 0xA6, 0xBF)),
+        b'R' => Some((0xD2, 0x40, 0x2A)),
+        _ => None,
+    }
+}
 
 impl Paint {
     fn wrap(&self, code: &str, text: &str) -> String {
@@ -70,41 +89,40 @@ impl Paint {
     fn warn(&self, t: &str) -> String {
         self.wrap("33", t)
     }
-    /// One row of the flag mark: white field, blue cross. Without colour,
-    /// the same shape in block characters.
-    fn flag_row(&self, row: usize) -> String {
-        // 10 columns by 3 rows: the cross sits toward the hoist, as on
-        // the flag (5 + 3 + 10 by 4 + 3 + 4).
-        const W: usize = 10;
-        let blue_col = |c: usize| (3..5).contains(&c);
-        let blue_row = row == 1;
-        if !self.on {
-            return (0..W)
-                .map(|c| {
-                    if blue_row || blue_col(c) {
-                        '█'
-                    } else {
-                        '░'
-                    }
-                })
-                .collect();
-        }
-        let (r, g, b) = FLAG_BLUE;
+    /// One row (of three) of Muistio's mark, a notepad and a red pen, in
+    /// half blocks: each character is two pixels, the upper one its
+    /// foreground and the lower one its background. Without colour, the same
+    /// shape in block characters.
+    fn mark_row(&self, row: usize) -> String {
+        let top = MARK[2 * row].as_bytes();
+        let bottom = MARK[2 * row + 1].as_bytes();
         let mut out = String::new();
-        let mut current: Option<bool> = None;
-        for c in 0..W {
-            let blue = blue_row || blue_col(c);
-            if current != Some(blue) {
-                if blue {
-                    out.push_str(&format!("\x1b[48;2;{r};{g};{b}m"));
-                } else {
-                    out.push_str("\x1b[48;2;245;247;250m");
-                }
-                current = Some(blue);
+        for (&t, &b) in top.iter().zip(bottom) {
+            if !self.on {
+                // Paper is left blank, so the lines and the pen show.
+                let ink = |c: u8| !matches!(c, b'.' | b'W');
+                out.push(match (ink(t), ink(b)) {
+                    (true, true) => '█',
+                    (true, false) => '▀',
+                    (false, true) => '▄',
+                    (false, false) => ' ',
+                });
+                continue;
             }
-            out.push(' ');
+            // An empty half is left to the terminal's background: a half
+            // block in the default colour would show as a grey stripe.
+            let fg = |(r, g, bl): (u8, u8, u8)| format!("38;2;{r};{g};{bl}");
+            let bg = |(r, g, bl): (u8, u8, u8)| format!("48;2;{r};{g};{bl}");
+            match (mark_color(t), mark_color(b)) {
+                (None, None) => out.push_str("\x1b[0m "),
+                (None, Some(lo)) => out.push_str(&format!("\x1b[0;{}m▄", fg(lo))),
+                (Some(hi), None) => out.push_str(&format!("\x1b[0;{}m▀", fg(hi))),
+                (Some(hi), Some(lo)) => out.push_str(&format!("\x1b[{};{}m▀", fg(hi), bg(lo))),
+            }
         }
-        out.push_str("\x1b[0m");
+        if self.on {
+            out.push_str("\x1b[0m");
+        }
         out
     }
 }
@@ -207,10 +225,10 @@ fn project_name(project: &str) -> &str {
 /// Where the note is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
-    /// As `systemMessage`: the flag mark and the name head the note.
+    /// As `systemMessage`: the mark and the name head the note.
     Note,
     /// In the Claude Code mod's card, which draws the name as its title
-    /// and the flag beside the text: neither is in the note.
+    /// and the mark beside the text: neither is in the note.
     Card,
 }
 
@@ -252,7 +270,7 @@ pub fn render(
     }
 
     let mut out = Vec::new();
-    // Header: the flag mark, three rows, beside the name and the figures.
+    // Header: the mark, three rows, beside the name and the figures.
     let summary = match given {
         Some(i) => {
             let mut kinds: Vec<(&str, usize)> = Vec::new();
@@ -293,12 +311,12 @@ pub fn render(
         Layout::Note => {
             out.push(format!(
                 "{}  {}{}",
-                p.flag_row(0),
+                p.mark_row(0),
                 p.heading("muistio"),
                 p.dim(&format!("  ·  {}", project_name(project)))
             ));
-            out.push(format!("{}  {summary}", p.flag_row(1)));
-            out.push(format!("{}  {}", p.flag_row(2), p.dim(&now)));
+            out.push(format!("{}  {summary}", p.mark_row(1)));
+            out.push(format!("{}  {}", p.mark_row(2), p.dim(&now)));
         }
         Layout::Card => {
             out.push(p.dim(&format!("{}  ·  {now}", project_name(project))));
@@ -459,10 +477,10 @@ pub fn render(
         out.push(format!("{}  {}", p.heading("Panel"), p.blue(url)));
     }
     // Claude Code puts `SessionStart:startup says:` before the first line;
-    // starting on the next one keeps the flag's rows in line.
+    // starting on the next one keeps the mark's rows in line.
     Ok(match layout {
         // Claude Code puts "SessionStart:startup says:" before the first
-        // line; the flag starts on the next one.
+        // line; the mark starts on the next one.
         Layout::Note => format!("\n{}", out.join("\n")),
         Layout::Card => out.join("\n"),
     })
@@ -516,12 +534,19 @@ mod tests {
     }
 
     #[test]
-    fn the_flag_has_its_cross_toward_the_hoist_without_colour_too() {
+    fn the_mark_is_a_notepad_and_a_pen_without_colour_too() {
         let p = Paint { on: false };
-        assert_eq!(p.flag_row(0), "░░░██░░░░░");
-        assert_eq!(p.flag_row(1), "██████████");
-        assert_eq!(p.flag_row(2), "░░░██░░░░░");
+        let rows: Vec<String> = (0..3).map(|r| p.mark_row(r)).collect();
+        assert_eq!(rows, [" █▀██▀█   ", " █ ▄▄ █ ▄ ", " █▄▄▄▄█▀  "]);
         assert!(!p.blue("x").contains('\x1b'));
+        // In colour, no half block is drawn in the terminal's default
+        // colour (it shows as a stripe): empty cells are spaces.
+        let lit = Paint { on: true };
+        for r in 0..3 {
+            let row = lit.mark_row(r);
+            assert!(!row.contains("39;"), "{row:?}");
+            assert!(!row.contains(";49m"), "{row:?}");
+        }
     }
 
     #[test]
