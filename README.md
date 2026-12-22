@@ -126,15 +126,15 @@ Memories belong to the current project (the nearest directory with `.git`) unles
 `muistio install` sets up the four hooks and the MCP server. `integrations/claude-code/` is the same as a plugin: `hooks/hooks.json` wires the four hooks, `.mcp.json` the MCP server; both expect `muistio` on `PATH`. The repository is also a plugin marketplace: `claude plugin marketplace add muistio-dev/muistio`, then `claude plugin install muistio@muistio` (run `muistio uninstall` first if `muistio install` set the hooks up, or they run twice).
 
 - **SessionStart** injects the owner's top rules and decisions, and the facts they indexed, as one line each (default budget 1 500 tokens).
-  It also shows *you* (never the model) a note on a new session or after `/clear`, headed by Muistio's mark (a notepad and a red pen): how many memories the session was given and the first eight of them (a marker for each kind, ▲ for a changed source), what waits for you (suggestions, changed sources), recent work here (the last five sessions with edits in this project: the newest commit's subject, then its files), memories written in the last seven days, and the panel's link. Times are in this machine's time zone. For example, without its colours:
+  It also shows *you* (never the model) a note on a new session or after `/clear`, headed by Muistio's mark (a notepad and a red pen): how many memories the session was given and the first fifteen of them (a marker for each kind, ▲ for a changed source, ✓ and a number for how many sessions it was used in, ↳ and its source for one tied to a file, commit or link; a legend beside the heading says which is which), what waits for you (suggestions, changed sources), recent work here (the last five sessions with edits in this project: the newest commit's subject, then its files), memories written in the last seven days, and the panel's link. Times are in this machine's time zone. For example, without its colours:
   ```
    █▀██▀█     muistio  ·  billing-api
    █ ▄▄ █ ▄   9 of 140 memories given to Claude  · 6 rules, 3 facts · ~610 tokens
    █▄▄▄▄█▀    02.03.2026 16:10
 
-  Given to Claude
-    ■    #12 Money is stored as integer cents, never as floats
-    ■     #4 Deploy to staging first; production only after the smoke tests pass
+  Given to Claude   ■ rule  ◆ decision  ● fact  ○ event  ▲ source changed  ✓3 used in 3 sessions  ↳ its source
+    ■ ✓4     #12 Money is stored as integer cents, never as floats  ↳ money.rs:8
+    ■         #4 Deploy to staging first; production only after the smoke tests pass
     ...
 
   Waiting for you

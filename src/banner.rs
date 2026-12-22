@@ -14,11 +14,12 @@ use std::collections::HashMap;
 use anyhow::Result;
 
 use crate::inject::{Injection, clip};
+use crate::model::{Anchor, AnchorKind};
 use crate::store::Store;
 use crate::worklog::SessionWork;
 
 /// How many of the memories given to Claude the note names.
-pub const TITLES: usize = 8;
+pub const TITLES: usize = 15;
 /// How many recent sessions with edits here the note lists.
 pub const SESSIONS: usize = 5;
 /// How many memories written lately the note lists, and how far back.
@@ -41,6 +42,14 @@ struct Paint {
 
 /// Blue for headings and links, light enough to read on a dark terminal.
 const TEXT_BLUE: (u8, u8, u8) = (0x5B, 0x9B, 0xF0);
+
+/// One colour per marker, each distinct on a dark terminal: rules blue,
+/// decisions gold, facts violet, a changed source red, used before green.
+const RULE_COLOR: (u8, u8, u8) = TEXT_BLUE;
+const DECISION_COLOR: (u8, u8, u8) = (0xE8, 0xB3, 0x4A);
+const FACT_COLOR: (u8, u8, u8) = (0xB0, 0x8C, 0xF0);
+const SUSPECT_COLOR: (u8, u8, u8) = (0xE0, 0x5A, 0x4A);
+const USED_COLOR: (u8, u8, u8) = (0x6C, 0xC6, 0x6E);
 
 /// Muistio's mark at note size, 10 by 6 pixels: outline (K), paper (W),
 /// ruled lines (L) and the pen (R); a dot is the terminal's background. The
@@ -72,9 +81,11 @@ impl Paint {
             text.to_string()
         }
     }
-    fn blue(&self, t: &str) -> String {
-        let (r, g, b) = TEXT_BLUE;
+    fn rgb(&self, (r, g, b): (u8, u8, u8), t: &str) -> String {
         self.wrap(&format!("38;2;{r};{g};{b}"), t)
+    }
+    fn blue(&self, t: &str) -> String {
+        self.rgb(TEXT_BLUE, t)
     }
     fn heading(&self, t: &str) -> String {
         let (r, g, b) = TEXT_BLUE;
@@ -202,14 +213,99 @@ fn file_name(path: &str) -> &str {
 /// changed.
 fn marker(p: &Paint, kind: &str, status: &str) -> String {
     if status == "suspect" {
-        return p.warn("▲");
+        return p.rgb(SUSPECT_COLOR, "▲");
     }
     match kind {
-        "rule" => p.blue("■"),
-        "decision" => p.white("◆"),
-        "fact" => p.blue("●"),
+        "rule" => p.rgb(RULE_COLOR, "■"),
+        "decision" => p.rgb(DECISION_COLOR, "◆"),
+        "fact" => p.rgb(FACT_COLOR, "●"),
         _ => p.dim("○"),
     }
+}
+
+/// What the markers mean, once, beside the first list's heading.
+fn legend(p: &Paint) -> String {
+    let parts = [
+        (marker(p, "rule", "active"), "rule"),
+        (marker(p, "decision", "active"), "decision"),
+        (marker(p, "fact", "active"), "fact"),
+        (marker(p, "event", "active"), "event"),
+        (marker(p, "", "suspect"), "source changed"),
+        (p.rgb(USED_COLOR, "✓3"), "used in 3 sessions"),
+        (p.dim("↳"), "its source"),
+    ];
+    parts
+        .iter()
+        .map(|(m, label)| format!("{m} {}", p.dim(label)))
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
+/// Where a memory came from, short: `hook.rs:40`, `parse_args in cli.rs`,
+/// a commit's first seven characters, or a link's host.
+fn source_label(a: &Anchor) -> String {
+    let file = a.path.as_deref().map(file_name).unwrap_or(&a.target);
+    match a.kind {
+        AnchorKind::FileSpan => match a.line_start {
+            Some(line) => format!("{file}:{line}"),
+            None => file.to_string(),
+        },
+        AnchorKind::Symbol => {
+            let name = a.target.split('@').next().unwrap_or(&a.target);
+            format!("{name} in {file}")
+        }
+        AnchorKind::Commit => a.target.chars().take(7).collect(),
+        AnchorKind::Url => {
+            let rest = a.target.split("://").nth(1).unwrap_or(&a.target);
+            rest.split(['/', '?', '#'])
+                .next()
+                .unwrap_or(rest)
+                .to_string()
+        }
+    }
+}
+
+/// Each memory's first source, as [`source_label`] writes it.
+fn first_sources(store: &Store, ids: &[i64]) -> Result<HashMap<i64, String>> {
+    Ok(store
+        .anchors_for(ids)?
+        .into_iter()
+        .filter_map(|(id, anchors)| anchors.first().map(|a| (id, source_label(a))))
+        .collect())
+}
+
+/// A memory's line in a list: kind marker, ✓ and the number of sessions
+/// it was used in (blank when none), its id, its title and, when it has
+/// one, its source.
+fn memory_line(
+    p: &Paint,
+    (kind, status, title): (&str, &str, &str),
+    id: &str,
+    used: u32,
+    source: Option<&str>,
+    width: usize,
+) -> String {
+    // A fixed column (up to ✓999), so ids and titles stay in line.
+    let tick = if used > 0 {
+        let t = format!("✓{}", used.min(999));
+        let pad = 4usize.saturating_sub(t.chars().count());
+        format!("{}{}", p.rgb(USED_COLOR, &t), " ".repeat(pad))
+    } else {
+        " ".repeat(4)
+    };
+    let (title, source) = match source {
+        Some(s) => {
+            let s = clip(s, 32);
+            let room = width.saturating_sub(s.chars().count() + 4).max(40);
+            (clip(title, room), format!("  {}", p.dim(&format!("↳ {s}"))))
+        }
+        None => (clip(title, width), String::new()),
+    };
+    format!(
+        "{} {tick} {} {title}{source}",
+        marker(p, kind, status),
+        p.dim(id)
+    )
 }
 
 /// The last part of a project path, for the header.
@@ -253,6 +349,9 @@ pub fn render(
         [],
         |r| r.get(0),
     )?;
+
+    // In how many sessions each memory was used (✓ and the number).
+    let usage = store.usage_counts()?;
 
     // What Claude was given, in injection order.
     let given = injection.filter(|i| !i.items.is_empty());
@@ -327,7 +426,9 @@ pub fn render(
     // The memories given, kind by marker.
     if let Some(i) = given {
         out.push(String::new());
-        out.push(p.heading("Given to Claude"));
+        out.push(format!("{}   {}", p.heading("Given to Claude"), legend(&p)));
+        let ids: Vec<i64> = i.items.iter().map(|(id, _)| *id).collect();
+        let sources = first_sources(store, &ids)?;
         let mut shown = 0;
         for (id, _) in &i.items {
             if shown == TITLES {
@@ -335,10 +436,15 @@ pub fn render(
             }
             if let Some((kind, status, title)) = rows.get(id) {
                 out.push(format!(
-                    "  {} {} {}",
-                    marker(&p, kind, status),
-                    p.dim(&format!("{:>5}", format!("#{id}"))),
-                    clip(title, TITLE_WIDTH)
+                    "  {}",
+                    memory_line(
+                        &p,
+                        (kind, status, title),
+                        &format!("{:>5}", format!("#{id}")),
+                        usage.get(id).copied().unwrap_or(0),
+                        sources.get(id).map(String::as_str),
+                        TITLE_WIDTH,
+                    )
                 ));
                 shown += 1;
             }
@@ -457,17 +563,31 @@ pub fn render(
     if !lately.is_empty() {
         out.push(String::new());
         out.push(format!(
-            "{}  {}",
+            "{}  {}{}",
             p.heading("Remembered lately"),
-            p.dim(&format!("last {} days", LATELY_DAYS as u32))
+            p.dim(&format!("last {} days", LATELY_DAYS as u32)),
+            // The legend stands beside the first list; with nothing given,
+            // this is the first.
+            if given.is_none() {
+                format!("   {}", legend(&p))
+            } else {
+                String::new()
+            }
         ));
+        let ids: Vec<i64> = lately.iter().map(|l| l.0).collect();
+        let sources = first_sources(store, &ids)?;
         for (id, kind, status, title, created) in &lately {
             out.push(format!(
-                "  {}  {} {} {}",
+                "  {}  {}",
                 p.blue(&local_day_time(conn, created)),
-                marker(&p, kind, status),
-                p.dim(&format!("#{id}")),
-                clip(title, TITLE_WIDTH - 10)
+                memory_line(
+                    &p,
+                    (kind, status, title),
+                    &format!("#{id}"),
+                    usage.get(id).copied().unwrap_or(0),
+                    sources.get(id).map(String::as_str),
+                    TITLE_WIDTH - 10,
+                )
             ));
         }
     }
@@ -546,6 +666,120 @@ mod tests {
             let row = lit.mark_row(r);
             assert!(!row.contains("39;"), "{row:?}");
             assert!(!row.contains(";49m"), "{row:?}");
+        }
+    }
+
+    fn anchor(kind: AnchorKind, target: &str, path: Option<&str>, line: Option<u32>) -> Anchor {
+        Anchor {
+            id: 1,
+            memory_id: 1,
+            kind,
+            target: target.into(),
+            path: path.map(Into::into),
+            line_start: line,
+            line_end: line,
+            fingerprint: String::new(),
+            file_size: None,
+            file_mtime: None,
+            state: crate::model::AnchorState::Ok,
+            reason: None,
+            checked_at: None,
+            verified_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn sources_are_short() {
+        let a = anchor(
+            AnchorKind::FileSpan,
+            "src/hook.rs:40-52",
+            Some("src/hook.rs"),
+            Some(40),
+        );
+        assert_eq!(source_label(&a), "hook.rs:40");
+        let a = anchor(
+            AnchorKind::Symbol,
+            "parse_args@src/cli.rs",
+            Some("src/cli.rs"),
+            None,
+        );
+        assert_eq!(source_label(&a), "parse_args in cli.rs");
+        let a = anchor(
+            AnchorKind::Commit,
+            "4f2a9c1d0e3b@/code/app",
+            Some("/code/app"),
+            None,
+        );
+        assert_eq!(source_label(&a), "4f2a9c1");
+        let a = anchor(
+            AnchorKind::Url,
+            "https://docs.rs/rusqlite/latest",
+            None,
+            None,
+        );
+        assert_eq!(source_label(&a), "docs.rs");
+    }
+
+    #[test]
+    fn a_line_marks_use_and_source_and_keeps_its_width() {
+        let p = Paint { on: false };
+        let line = memory_line(
+            &p,
+            ("rule", "active", "Money is integer cents"),
+            "#12",
+            12,
+            Some("money.rs:8"),
+            110,
+        );
+        assert_eq!(line, "■ ✓12  #12 Money is integer cents  ↳ money.rs:8");
+        let line = memory_line(&p, ("fact", "suspect", "Old port"), "#3", 0, None, 110);
+        assert_eq!(line, "▲      #3 Old port");
+        // Used in one session or in a hundred, the id starts in one column.
+        let once = memory_line(&p, ("rule", "active", "a"), "#1", 1, None, 110);
+        let often = memory_line(&p, ("rule", "active", "a"), "#1", 100, None, 110);
+        assert_eq!(once.find("#1").map(|b| once[..b].chars().count()), Some(7));
+        assert_eq!(
+            often.find("#1").map(|b| often[..b].chars().count()),
+            Some(7)
+        );
+        // A long title gives way to the source, which is never cut off.
+        let long = "word ".repeat(40);
+        let line = memory_line(
+            &p,
+            ("rule", "active", &long),
+            "#1",
+            0,
+            Some("hook.rs:1"),
+            110,
+        );
+        assert!(line.ends_with("↳ hook.rs:1"), "{line}");
+        assert!(line.chars().count() <= 110 + 10, "{line}");
+    }
+
+    #[test]
+    fn the_legend_names_every_marker_and_kinds_differ_in_colour() {
+        let plain = legend(&Paint { on: false });
+        for m in [
+            "■ rule",
+            "◆ decision",
+            "● fact",
+            "○ event",
+            "▲ source changed",
+            "✓3 used in 3 sessions",
+            "↳ its source",
+        ] {
+            assert!(plain.contains(m), "{plain}");
+        }
+        let lit = Paint { on: true };
+        let colours: Vec<String> = ["rule", "decision", "fact"]
+            .iter()
+            .map(|k| marker(&lit, k, "active"))
+            .chain([marker(&lit, "rule", "suspect")])
+            .collect();
+        for (i, a) in colours.iter().enumerate() {
+            for b in &colours[i + 1..] {
+                assert_ne!(a.split('m').next(), b.split('m').next(), "{a:?} {b:?}");
+            }
         }
     }
 

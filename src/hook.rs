@@ -947,7 +947,7 @@ mod tests {
         std::fs::create_dir_all(proj.join(".git")).unwrap();
         let db = dir.path().join("m.db");
         let store = Store::open(&db).unwrap();
-        for i in 0..12 {
+        for i in 0..19 {
             gate::write(
                 &store,
                 &NewMemory {
@@ -1002,7 +1002,7 @@ mod tests {
         };
         assert_eq!(
             section("Given to Claude"),
-            crate::banner::TITLES.min(12),
+            crate::banner::TITLES.min(19),
             "{shown}"
         );
         assert!(shown.contains("+4 more"), "{shown}");
