@@ -485,6 +485,55 @@ fn a_hook_whose_input_never_ends_gives_up_within_its_limit_and_says_where() {
     );
 }
 
+/// An agent's hook input is complete at its closing brace. The end of the
+/// pipe can come much later: on Windows a process started beside the hook
+/// can hold a copy of its other end. The hook answers without waiting.
+#[test]
+fn a_hook_answers_when_its_input_is_complete_though_the_pipe_stays_open() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let env = Env::new();
+    env.remember(&["-k", "rule", "-t", "Answer before the pipe closes"]);
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("muistio"))
+        .arg("--db")
+        .arg(&env.db)
+        .args(["hook", "SessionStart"])
+        .env("MUISTIO_LOG", &env.log)
+        .env("MUISTIO_HOOK_LIMIT_MS", "120000")
+        .env("MUISTIO_HOOK_SLOW_MS", "0")
+        .env("MUISTIO_PANEL", "0")
+        .current_dir(&env.project)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let input = env.input("SessionStart", "s", json!({"source": "startup"}));
+    let mut held_open = child.stdin.take().unwrap();
+    held_open.write_all(input.to_string().as_bytes()).unwrap();
+    held_open.flush().unwrap();
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(30) {
+            let _ = child.kill();
+            panic!("the hook was still waiting for the end of its input after 30 s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    drop(held_open);
+    assert!(status.success());
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
+    assert!(
+        stdout.contains("Answer before the pipe closes"),
+        "the memory is given: {stdout}"
+    );
+    assert_eq!(env.log_text(), "", "and nothing went wrong");
+}
+
 /// SQLite's timeout is per statement, and a prompt hook makes several small
 /// writes: while another process held the write lock each waited two
 /// seconds in turn, the hook ran past the agent's five, and its answer was

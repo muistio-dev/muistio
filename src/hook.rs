@@ -275,6 +275,33 @@ fn cwd_of(input: &HookInput) -> Result<PathBuf> {
     }
 }
 
+/// Read the one JSON value an agent sends a hook, and stop there.
+///
+/// Not to the end of the input: the value is complete at its closing
+/// brace, and the end comes only when every holder of the pipe's other end
+/// has closed it. On Windows a process the agent started at the same time
+/// (another plugin's hook, say) can hold a copy, and a hook that waited
+/// for the end waited for that process.
+fn read_input<T: serde::de::DeserializeOwned>(stdin: &mut dyn Read) -> Result<T> {
+    use std::io::BufRead;
+    crate::deadline::stage("input");
+    let mut reader = std::io::BufReader::new(stdin.take(MAX_INPUT_BYTES + 1));
+    // The wait for the first bytes is the agent's; the rest is reading.
+    reader.fill_buf().context("cannot read hook input")?;
+    crate::deadline::stage("read");
+    let parsed = {
+        let mut de = serde_json::Deserializer::from_reader(&mut reader);
+        T::deserialize(&mut de)
+    };
+    let over = reader.get_ref().limit() == 0;
+    ensure!(
+        !over,
+        "hook input is over {} MiB; ignored",
+        MAX_INPUT_BYTES >> 20
+    );
+    parsed.context("hook input is not valid JSON")
+}
+
 /// Handle one hook call. `Ok(None)` means: print nothing.
 pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<Value>> {
     let session = input.session_id.as_deref().unwrap_or("unknown");
@@ -548,25 +575,14 @@ fn run(
     stdin: &mut dyn Read,
     out: &mut dyn Write,
 ) -> Result<()> {
-    crate::deadline::stage("input");
-    let mut raw = String::new();
-    stdin
-        .take(MAX_INPUT_BYTES + 1)
-        .read_to_string(&mut raw)
-        .context("cannot read hook input")?;
-    ensure!(
-        raw.len() as u64 <= MAX_INPUT_BYTES,
-        "hook input is over {} MiB; ignored",
-        MAX_INPUT_BYTES >> 20
-    );
-    crate::deadline::stage("parse");
     let db_path = paths::database_path(db)?;
     let output = if agent == Agent::Claude {
-        let input: HookInput =
-            serde_json::from_str(&raw).context("hook input is not valid JSON")?;
+        let input: HookInput = read_input(stdin)?;
+        crate::deadline::stage("parse");
         handle(event, &input, &db_path)?
     } else {
-        let value: Value = serde_json::from_str(&raw).context("hook input is not valid JSON")?;
+        let value: Value = read_input(stdin)?;
+        crate::deadline::stage("parse");
         let mut answers = Vec::new();
         for (internal, call) in agents::calls(agent, event, &value) {
             let mut call = call;
