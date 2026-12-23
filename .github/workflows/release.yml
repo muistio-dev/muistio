@@ -87,3 +87,22 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+
+  # The installer is what most people run first: prove it against the release
+  # just published, on a machine with nothing of ours on it.
+  installer:
+    name: install.sh (${{ matrix.os }})
+    needs: release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-latest, ubuntu-22.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the tagged release, then the latest one
+        run: |
+          MUISTIO_VERSION="$GITHUB_REF_NAME" MUISTIO_BIN_DIR="$RUNNER_TEMP/bin" sh install.sh
+          test "$("$RUNNER_TEMP/bin/muistio" --version)" = "muistio ${GITHUB_REF_NAME#v}"
+          MUISTIO_BIN_DIR="$RUNNER_TEMP/latest" sh install.sh
+          "$RUNNER_TEMP/latest/muistio" --version

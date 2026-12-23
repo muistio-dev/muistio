@@ -6,7 +6,7 @@
 
 ## Status
 
-**Version 0.1.0, not released yet.** Its author has used it every day since 2026-12-17, on Windows with Claude Code. The tests also pass on Linux. macOS has not been tested yet: the first release waits for the macOS CI job (see the release gates below).
+**Version 0.1.0.** Its author has used it every day since 2026-12-17, on Windows with Claude Code. The tests pass on Linux, macOS and Windows on every push; on macOS it has not yet been used day to day.
 
 Works and is tested (218 tests, plus an opt-in latency measurement):
 
@@ -50,7 +50,7 @@ The first two columns were measured back to back; timings on this machine vary b
 
 **Release gates**, as restated on 2026-12-18:
 
-- **Platforms:** the CI jobs pass on Linux, macOS and Windows, and on the minimum supported Rust. Status: Windows and Linux pass locally; macOS has never run (CI starts when the repository is public).
+- **Platforms:** the CI jobs pass on Linux, macOS and Windows, and on the minimum supported Rust. Status: met since 2026-12-21; every push runs them.
 
 - **Latency:** the work inside a hook, as `muistio eval` measures it in process (`--max-p95-ms`), has a p95 under 30 ms per hook. Wall-clock time from spawn to exit is not the gate, as it is mostly the operating system starting a process (see above). Status: met on the synthetic and multilingual sets (`UserPromptSubmit` p95 3 ms and 2 ms) and on a private store of a few hundred notes (under 10 ms). On a private store of about 6,000 memories (not in the repository), met on an idle machine and sensitive to load: on 2026-12-18, with other test suites running, the prompts of both sets measured `UserPromptSubmit` p95 39 to 64 ms over three runs (`search` 23 to 28 ms, `SessionStart` 7 ms); after a restart, the same binary on the same prompts measured 7.5 to 9.2 ms over five runs on an idle machine (`search` 3.8 to 4.5 ms, `SessionStart` 1.4 ms) and 14.8 to 18.2 ms over three runs while Docker Desktop was starting.
 - **Size:** 10,000 memories holding about 23.5 MB of text (title, body and aliases; 2,350 bytes a memory, the profile of that store) take under 50 MB on disk, not counting the usage log. Status: 30.8 MB measured on that store (with a small log), 48.5 MB projected at 10,000; met by a small margin, by projection.
@@ -80,7 +80,13 @@ Muistio is built around three rules:
 
 ## Install
 
-From a release (once published): download the archive for your platform from the GitHub releases page, put `muistio` (`muistio.exe` on Windows) somewhere on your `PATH`, then:
+On Linux and macOS, one command downloads the release binary for your machine, checks its SHA-256 and puts it in `~/.local/bin`. It needs no Rust, no compiler and no `sudo`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/muistio-dev/muistio/main/install.sh | sh
+```
+
+`MUISTIO_BIN_DIR` picks another folder and `MUISTIO_VERSION=v0.1.0` a release. If the folder is not on your `PATH`, the script says so and prints the line to add. On Windows, download the zip from the [releases page](https://github.com/muistio-dev/muistio/releases) and put `muistio.exe` somewhere on your `PATH`. Then:
 
 ```sh
 muistio install            # hooks + MCP server for Claude Code; --agent codex|gemini|cursor for the others
@@ -88,7 +94,7 @@ muistio install --dry-run  # show what would change first
 muistio doctor             # check the database and the setup
 ```
 
-From source, with Rust 1.88 or newer: `cargo install --git https://github.com/muistio-dev/muistio --locked`, then `muistio install`.
+From source, with Rust 1.88 or newer and a C compiler (`build-essential` on Debian and Ubuntu): `cargo install --git https://github.com/muistio-dev/muistio --locked`, then `muistio install`.
 
 `install` changes only Muistio's own entries in the agent's settings file and keeps everything else, in its order. The first time it changes a file, the file as it was is kept as `<file>.muistio-backup` (never overwritten later). Running it again (after an upgrade, say) updates the entries where they are and keeps what you added to them (a timeout, `NAME=value` settings before the program, an MCP server's `env`); an MCP server already registered through `claude` or `codex` is left alone, with the command to change it printed when it points at another program. If Claude Code's Muistio plugin is enabled, `install` changes nothing, as the plugin already wires everything. `muistio uninstall` removes the entries and the MCP registration; the database (`~/.muistio/muistio.db`) is kept.
 

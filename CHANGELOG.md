@@ -4,7 +4,9 @@ All notable changes to Muistio are listed here. Versions follow [Semantic Versio
 
 ## [Unreleased]
 
-First public version (0.1.0), not yet tagged.
+## [0.1.0] - 2026-12-23
+
+First public version.
 
 - A store of rules, decisions, facts and events in one SQLite file, each memory optionally anchored to file lines, a whole file, a commit, a symbol or a URL. `verify` marks a memory *suspect* when its source changes, and follows files renamed in git.
 - Writes only on purpose: `remember`, or a lesson suggested at the end of a session and approved on the command line (`approve`, `reject`) or in the local panel. The model cannot approve its own suggestions.
@@ -20,6 +22,7 @@ First public version (0.1.0), not yet tagged.
 - The Claude Code plugin draws the session-start note as a framed card with Muistio's mark beside it (a Claude Code mod, `hooks/card.ts`); the hook writes the note to the file the mod names instead of `systemMessage`, and falls back to `systemMessage` if it cannot.
 - A store is upgraded under the write lock in one transaction, after a verified backup; without the backup the upgrade does not run.
 - Release binaries for Linux, macOS and Windows built from a tag.
+- `install.sh` for Linux and macOS: one command downloads the release binary for the machine, checks its SHA-256 and puts it in `~/.local/bin`, with no Rust, compiler or `sudo`. The release workflow runs it against the release it just published.
 
 ### Fixed before release (found by scenario testing)
 
