@@ -4,8 +4,10 @@ All notable changes to Muistio are listed here. Versions follow [Semantic Versio
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-23
+
 - Fixed: a prompt hook could run past the five seconds an agent allows, and lose its answer, while another process was writing to the store. SQLite's timeout is per statement and the hook's small writes each waited two seconds in turn. They now share a budget of 0.4 seconds, after which they are skipped and the memories are still given.
-- A hook keeps its own time limit (3 seconds, `MUISTIO_HOOK_LIMIT_MS`, 0 for none): past it, it logs the stage it was in and how long each stage took, and exits 0 with no output, instead of being killed with nothing in the log. A hook that took a second or more logs the same line (`MUISTIO_HOOK_SLOW_MS`). It also ends when its agent never closes its input.
+- A hook keeps its own time limit (4 seconds, `MUISTIO_HOOK_LIMIT_MS`, 0 for none): past it, it logs the stage it was in and how long each stage took, and exits 0 with no output, instead of being killed with nothing in the log. A hook that took a second or more logs the same line (`MUISTIO_HOOK_SLOW_MS`). It also ends when its agent never closes its input.
 - Windows: a hook's children no longer inherit the pipes its agent reads, so a `git` still running when a hook ends cannot keep the agent waiting.
 - `--db` with a bare file name logs beside that file, not to the default store's log.
 

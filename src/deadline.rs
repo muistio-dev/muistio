@@ -20,7 +20,7 @@ use crate::paths::log_line;
 
 /// The limit when `MUISTIO_HOOK_LIMIT_MS` is not set. Agents allow 5 s and
 /// more; this leaves room to log and exit before they give up.
-pub const DEFAULT_LIMIT_MS: u64 = 3000;
+pub const DEFAULT_LIMIT_MS: u64 = 4000;
 
 /// A hook that took this long is logged even though it finished, when
 /// `MUISTIO_HOOK_SLOW_MS` is not set.
