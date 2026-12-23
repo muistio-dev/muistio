@@ -582,6 +582,76 @@ fn index_text(text: &str) -> String {
 
 const NOW_SQL: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
+/// Whether this process is upgrading a store, or waiting for another
+/// process that is.
+static UPGRADING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`UPGRADING`]. A hook past its time limit does not give up then.
+pub fn upgrading() -> bool {
+    UPGRADING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// How long one hook may wait for other processes' writes, in all, and how
+/// long it has. Shared with the hook's watchdog thread, which reports it.
+#[derive(Default)]
+pub struct LockWait {
+    budget_ms: std::sync::atomic::AtomicU64,
+    waited_ms: std::sync::atomic::AtomicU64,
+    gave_up: std::sync::atomic::AtomicBool,
+}
+
+impl LockWait {
+    /// Milliseconds waited so far, and whether the budget ran out and the
+    /// hook went on without the lock.
+    pub fn waited(&self) -> (u64, bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (self.waited_ms.load(SeqCst), self.gave_up.load(SeqCst))
+    }
+}
+
+thread_local! {
+    static LOCK_WAIT: std::cell::RefCell<std::sync::Arc<LockWait>> =
+        std::cell::RefCell::new(std::sync::Arc::new(LockWait::default()));
+}
+
+/// Give the hook on this thread `ms` in all to wait for the store's write
+/// lock, across every statement and every connection it opens with
+/// [`Store::open_for_hook`]; 0 goes back to the usual wait per statement.
+/// Returns the counters, new for this hook.
+///
+/// SQLite's own timeout is per statement. A hook makes several small writes
+/// (what it showed, what was used, the work log), so while another process
+/// held the lock each of them waited the full timeout in turn, and a hook
+/// that should take milliseconds ran past the time its agent allows and
+/// lost its answer. None of those writes is worth that: once the budget is
+/// spent, every later write fails at once and the hook still answers.
+pub fn set_lock_wait_budget(ms: u64) -> std::sync::Arc<LockWait> {
+    let fresh = std::sync::Arc::new(LockWait {
+        budget_ms: std::sync::atomic::AtomicU64::new(ms),
+        ..LockWait::default()
+    });
+    LOCK_WAIT.with(|w| *w.borrow_mut() = fresh.clone());
+    fresh
+}
+
+/// SQLite's busy handler for a hook: wait a little more, within the budget.
+fn wait_within_budget(_tries: i32) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    const STEP_MS: u64 = 20;
+    LOCK_WAIT.with(|w| {
+        let state = w.borrow();
+        let (budget, waited) = (state.budget_ms.load(SeqCst), state.waited_ms.load(SeqCst));
+        if waited >= budget {
+            state.gave_up.store(true, SeqCst);
+            return false;
+        }
+        let step = STEP_MS.min(budget - waited);
+        std::thread::sleep(std::time::Duration::from_millis(step));
+        state.waited_ms.store(waited + step, SeqCst);
+        true
+    })
+}
+
 impl Store {
     /// Open (creating if needed) the database and bring its schema up to date.
     pub fn open(path: &Path) -> Result<Self> {
@@ -604,6 +674,15 @@ impl Store {
     /// any other muistio command checkpoints when it closes.
     pub fn open_for_hook(path: &Path) -> Result<Self> {
         let store = Self::open(path)?;
+        if LOCK_WAIT.with(|w| {
+            w.borrow()
+                .budget_ms
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }) > 0
+        {
+            // Replaces the per-statement timeout set on every connection.
+            store.conn.busy_handler(Some(wait_within_budget))?;
+        }
         store.conn.set_db_config(
             rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
             true,
@@ -1814,9 +1893,11 @@ fn migrate_with(
     }
     // Another process (the MCP server beside a session-start hook) may be
     // upgrading the same store: wait for it rather than fail.
+    UPGRADING.store(true, std::sync::atomic::Ordering::SeqCst);
     conn.busy_timeout(std::time::Duration::from_secs(120))?;
     let upgraded = upgrade_locked(conn, backup_path);
     conn.busy_timeout(std::time::Duration::from_millis(2000))?;
+    UPGRADING.store(false, std::sync::atomic::Ordering::SeqCst);
     let from = upgraded?;
     let rewrote = (from + 1..=MIGRATIONS.len()).any(|v| REWRITING.contains(&v));
     if from > 0 && rewrote {

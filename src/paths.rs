@@ -23,9 +23,14 @@ static LOG_BESIDE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(Non
 /// the default store that is `~/.muistio/muistio.log`; a store elsewhere
 /// (`--db`, a test, a copy) keeps its errors out of the default store's log.
 pub fn log_beside(db: &Path) {
-    if let Some(dir) = db.parent().filter(|d| !d.as_os_str().is_empty())
-        && let Ok(mut beside) = LOG_BESIDE.lock()
-    {
+    // `--db copy.db` has an empty parent: that is the working directory,
+    // not a reason to write to the default store's log.
+    let dir = match db.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        Some(_) => Path::new("."),
+        None => return,
+    };
+    if let Ok(mut beside) = LOG_BESIDE.lock() {
         *beside = Some(dir.join("muistio.log"));
     }
 }
@@ -49,6 +54,40 @@ fn default_log_path() -> Option<PathBuf> {
     }
     std::env::home_dir().map(|h| h.join(".muistio").join("muistio.log"))
 }
+
+/// Stop child processes from inheriting this process's standard handles.
+///
+/// Windows hands a child every inheritable handle of its parent, whatever
+/// the child's own standard handles are. A hook's standard handles are the
+/// pipes its agent reads the answer from, and the agent waits until every
+/// holder of them has exited: a child that outlives the hook (the panel, a
+/// `git` still running when the hook gives up) would keep the agent waiting.
+#[cfg(windows)]
+pub fn std_handles_not_inheritable() {
+    type Handle = *mut core::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> Handle;
+        fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE.
+    for which in [-10i32, -11, -12] {
+        // SAFETY: plain Win32 calls on this process's own standard
+        // handles; an invalid or missing handle makes them fail, which
+        // is ignored.
+        unsafe {
+            let h = GetStdHandle(which as u32);
+            if !h.is_null() && h as isize != -1 {
+                SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+}
+
+/// Unix children get only the descriptors a `Command` gives them.
+#[cfg(not(windows))]
+pub fn std_handles_not_inheritable() {}
 
 /// Append one line to the log. Never fails: logging must not break a hook.
 pub fn log_line(message: &str) {

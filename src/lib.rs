@@ -12,6 +12,7 @@ pub mod cjk;
 pub mod claude_mem;
 pub mod cli;
 pub mod commands;
+pub mod deadline;
 pub mod doctor;
 pub mod eval;
 pub mod gate;

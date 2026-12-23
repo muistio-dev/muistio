@@ -30,6 +30,11 @@ impl Env {
         let mut cmd = Command::cargo_bin("muistio").unwrap();
         cmd.arg("--db").arg(&self.db);
         cmd.env("MUISTIO_LOG", &self.log);
+        // A debug build on a loaded machine can pass the default limit; the
+        // tests of the limit set their own.
+        cmd.env("MUISTIO_HOOK_LIMIT_MS", "120000");
+        // Nor is a slow run an error: tests that read the log expect it empty.
+        cmd.env("MUISTIO_HOOK_SLOW_MS", "0");
         cmd.current_dir(&self.project);
         // A test store never starts a panel unless the test asks.
         cmd.env_remove("MUISTIO_PANEL");
@@ -275,6 +280,8 @@ fn missing_database_directory_is_created() {
         .arg("--db")
         .arg(&db)
         .env("MUISTIO_LOG", &env.log)
+        .env("MUISTIO_HOOK_LIMIT_MS", "120000")
+        .env("MUISTIO_HOOK_SLOW_MS", "0")
         .args(["hook", "SessionStart"])
         .write_stdin(input.to_string())
         .assert()
@@ -296,6 +303,8 @@ fn unusable_database_path_exits_zero_and_logs() {
         .arg("--db")
         .arg(&db)
         .env("MUISTIO_LOG", &env.log)
+        .env("MUISTIO_HOOK_LIMIT_MS", "120000")
+        .env("MUISTIO_HOOK_SLOW_MS", "0")
         .args(["hook", "SessionStart"])
         .write_stdin(input.to_string())
         .assert()
@@ -429,5 +438,157 @@ fn session_start_starts_a_panel_and_does_not_wait_for_it() {
     assert!(
         String::from_utf8_lossy(&stopped.stdout).contains("stopped"),
         "it did start: {stopped:?}"
+    );
+}
+
+/// An agent that never closes the hook's stdin used to hold the hook until
+/// the agent killed it, with nothing in the log. The hook now ends itself
+/// within its own limit, exits 0 with no output, and names the stage.
+#[test]
+fn a_hook_whose_input_never_ends_gives_up_within_its_limit_and_says_where() {
+    use std::process::Stdio;
+    let env = Env::new();
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("muistio"))
+        .arg("--db")
+        .arg(&env.db)
+        .args(["hook", "UserPromptSubmit"])
+        .env("MUISTIO_LOG", &env.log)
+        .env("MUISTIO_HOOK_LIMIT_MS", "300")
+        .current_dir(&env.project)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Held open and never written to, as a stuck agent would.
+    let held_open = child.stdin.take().unwrap();
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(30) {
+            let _ = child.kill();
+            panic!("the hook was still waiting for its input after 30 s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    drop(held_open);
+    assert!(status.success(), "a hook that gives up still exits 0");
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
+    assert_eq!(stdout, "", "and prints nothing");
+    let log = env.log_text();
+    assert!(
+        log.contains("hook UserPromptSubmit gave up after") && log.contains("in stage \"input\""),
+        "the log names the stage: {log}"
+    );
+}
+
+/// SQLite's timeout is per statement, and a prompt hook makes several small
+/// writes: while another process held the write lock each waited two
+/// seconds in turn, the hook ran past the agent's five, and its answer was
+/// thrown away. The waits now share one short budget, the memories are
+/// still given, and the log says what was in the way.
+#[test]
+fn a_hook_answers_while_another_process_holds_the_write_lock() {
+    let env = Env::new();
+    let id = env.remember(&["-k", "rule", "-t", "Deploy to staging before production"]);
+    let holder = rusqlite::Connection::open(&env.db).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = std::time::Instant::now();
+    let out = env.hook(
+        "UserPromptSubmit",
+        env.input(
+            "UserPromptSubmit",
+            "s",
+            json!({"prompt": "how do we deploy to staging and then production"}),
+        ),
+    );
+    let took = started.elapsed();
+    holder.execute_batch("ROLLBACK").unwrap();
+    let out = out.expect("the memories are given although nothing could be written");
+    let ctx = context_of(&out, "UserPromptSubmit");
+    assert!(ctx.contains(&format!("#{id}]")), "{ctx}");
+    let log = env.log_text();
+    assert!(
+        log.contains("another process held the store's write lock: waited 400 ms"),
+        "the log says what was in the way: {log}"
+    );
+    // The hook's own figure, not the wall clock, which is mostly a debug
+    // build starting up.
+    let inside: u64 = log
+        .split("hook UserPromptSubmit took ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|ms| ms.parse().ok())
+        .unwrap_or_else(|| panic!("no timing line: {log}"));
+    assert!(
+        inside < 2000,
+        "the waits share one budget instead of adding up: {inside} ms ({took:?} in all)"
+    );
+}
+
+/// A lesson at the end of a turn is nothing but a write, so the Stop hook
+/// waits longer for the lock than a prompt hook does, and the lesson is
+/// stored once the other process lets go.
+#[test]
+fn a_lesson_is_still_stored_when_the_lock_is_held_briefly() {
+    let env = Env::new();
+    env.remember(&["-k", "fact", "-t", "placeholder so the store exists"]);
+    let holder = rusqlite::Connection::open(&env.db).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let release = std::thread::spawn(move || {
+        // Longer than a prompt hook's budget, shorter than the Stop hook's.
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        holder.execute_batch("ROLLBACK").unwrap();
+    });
+    let out = env.hook(
+        "Stop",
+        env.input(
+            "Stop",
+            "s",
+            json!({"last_assistant_message": "Done.\n\nLesson: check the lock before a long import."}),
+        ),
+    );
+    release.join().unwrap();
+    let out = out.expect("the suggestion is reported");
+    assert!(
+        out["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("Muistio suggests remembering"),
+        "{out}"
+    );
+}
+
+/// When the limit passes while the hook waits for the lock, the line that
+/// says it gave up also says what it was waiting for.
+#[test]
+fn a_hook_that_gives_up_waiting_for_the_lock_says_so() {
+    let env = Env::new();
+    env.remember(&["-k", "fact", "-t", "placeholder so the store exists"]);
+    let holder = rusqlite::Connection::open(&env.db).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let input = env.input(
+        "Stop",
+        "s",
+        json!({"last_assistant_message": "Done.\n\nLesson: check the lock before a long import."}),
+    );
+    // The Stop hook would wait two seconds for the lock; its limit is shorter.
+    let out = env
+        .cmd()
+        .env("MUISTIO_HOOK_LIMIT_MS", "1500")
+        .args(["hook", "Stop"])
+        .write_stdin(input.to_string())
+        .assert()
+        .code(0);
+    holder.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(out.get_output().stdout, b"", "nothing is printed");
+    let log = env.log_text();
+    assert!(
+        log.contains("hook Stop gave up after")
+            && log.contains("for another process's write to the store"),
+        "{log}"
     );
 }

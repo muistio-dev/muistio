@@ -304,7 +304,9 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
                     Trigger::File(&file_path)
                 }
             };
+            crate::deadline::stage("store");
             let store = Store::open_for_hook(db_path)?;
+            crate::deadline::stage("housekeeping");
             if let Some(raw) = raw_file
                 && work_log_enabled()
                 && input
@@ -335,6 +337,7 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
                 log_line(&format!("prune log: {e:#}"));
             }
             let users_session = input.agent_id.as_deref().is_none_or(str::is_empty);
+            crate::deadline::stage("panel");
             let panel = (event == "SessionStart")
                 .then(|| {
                     crate::serve::live_url(db_path).or_else(|| {
@@ -346,6 +349,7 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
                     })
                 })
                 .flatten();
+            crate::deadline::stage("work log");
             // A resumed transcript already has the line.
             let resumed = input.source.as_deref() == Some("resume");
             let recent_work: Vec<worklog::SessionWork> = match trigger {
@@ -369,6 +373,7 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
                 _ => Vec::new(),
             };
             let last_work = recent_work.first().cloned();
+            crate::deadline::stage("search");
             let mut policy = Policy::from_env(trigger);
             let injecting = policy.budget > 0;
             let mut injection = None;
@@ -386,6 +391,7 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
                 injection =
                     inject::build(&store, trigger, &project, &context, julian_now(), &policy)?;
             }
+            crate::deadline::stage("note");
             // `MUISTIO_BANNER=0` silences the link too: with the panel
             // started at every session, it would show at every start.
             let panel_line = || {
@@ -476,6 +482,7 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
                 return Ok(None);
             };
             if work_log_enabled() {
+                crate::deadline::stage("work log");
                 let store = Store::open_for_hook(db_path)?;
                 worklog::record_edit(&store, session, &cwd, raw, "Edit")?;
             }
@@ -486,6 +493,7 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
                 return Ok(None);
             }
             if work_log_enabled() {
+                crate::deadline::stage("git log");
                 let store = Store::open_for_hook(db_path)?;
                 if let Err(e) = worklog::refresh_commits(&store, session) {
                     log_line(&format!("work log: {e:#}"));
@@ -494,6 +502,7 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
             let Some(message) = input.last_assistant_message.as_deref() else {
                 return Ok(None);
             };
+            crate::deadline::stage("lessons");
             let lessons = extract_lessons(message);
             if lessons.is_empty() {
                 return Ok(None);
@@ -539,6 +548,7 @@ fn run(
     stdin: &mut dyn Read,
     out: &mut dyn Write,
 ) -> Result<()> {
+    crate::deadline::stage("input");
     let mut raw = String::new();
     stdin
         .take(MAX_INPUT_BYTES + 1)
@@ -549,6 +559,7 @@ fn run(
         "hook input is over {} MiB; ignored",
         MAX_INPUT_BYTES >> 20
     );
+    crate::deadline::stage("parse");
     let db_path = paths::database_path(db)?;
     let output = if agent == Agent::Claude {
         let input: HookInput =
@@ -571,6 +582,7 @@ fn run(
         }
         agents::render(agent, event, &answers)
     };
+    crate::deadline::stage("answer");
     if let Some(output) = output {
         let text = serde_json::to_string(&output)?;
         out.write_all(text.as_bytes())?;
@@ -606,6 +618,19 @@ fn install_panic_logger() {
     });
 }
 
+/// How long a hook may wait, in all, for another process's write to the
+/// store (see [`crate::store::set_lock_wait_budget`]). The hooks that answer
+/// the agent before it goes on wait briefly: what they write is bookkeeping,
+/// and the answer does not depend on it. The ones that only record (a
+/// lesson at the end of a turn, an edit) have nothing but the write, so they
+/// wait as long as the time limit leaves room for.
+fn lock_wait_budget(event: &str) -> u64 {
+    match event {
+        "SessionStart" | "UserPromptSubmit" | "PreToolUse" => 400,
+        _ => 2000,
+    }
+}
+
 /// Entry point for `muistio hook <Event>`. Always exits 0; errors and panics
 /// go to the log file, never to the user's session.
 pub fn main(
@@ -616,22 +641,39 @@ pub fn main(
     out: &mut dyn Write,
 ) -> ExitCode {
     install_panic_logger();
+    // Before anything can block: reading stdin can, if the agent never
+    // closes it.
+    let clock = crate::deadline::start(event);
+    // A hook that gives up before it opens the store still logs beside it.
+    if let Ok(path) = paths::database_path(db) {
+        paths::log_beside(&path);
+    }
+    paths::std_handles_not_inheritable();
+    clock.watch_lock(crate::store::set_lock_wait_budget(lock_wait_budget(event)));
     let mut buffer: Vec<u8> = Vec::new();
     IN_HOOK.with(|f| f.set(true));
     let result = catch_unwind(AssertUnwindSafe(|| {
         run(event, agent, db, stdin, &mut buffer)
     }));
     IN_HOOK.with(|f| f.set(false));
-    match result {
-        Ok(Ok(())) => {
-            // Print only after everything succeeded, so a failure halfway
-            // never leaves partial JSON on stdout.
-            let _ = out.write_all(&buffer);
-            let _ = out.flush();
+    // From here the hook ends itself; if the time limit got there first,
+    // the process is already exiting and prints nothing.
+    if clock.claim() {
+        match result {
+            Ok(Ok(())) => {
+                // Print only after everything succeeded, so a failure halfway
+                // never leaves partial JSON on stdout.
+                let _ = out.write_all(&buffer);
+                let _ = out.flush();
+            }
+            Ok(Err(err)) => log_line(&format!("hook {event} failed: {err:#}")),
+            Err(_) => {} // already logged by the panic hook
         }
-        Ok(Err(err)) => log_line(&format!("hook {event} failed: {err:#}")),
-        Err(_) => {} // already logged by the panic hook
+        clock.finish();
+    } else {
+        clock.leave_to_the_watchdog();
     }
+    crate::store::set_lock_wait_budget(0);
     ExitCode::SUCCESS
 }
 

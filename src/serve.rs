@@ -279,7 +279,7 @@ mod detach {
         // hands it every inheritable handle of this process, among them the
         // pipes the agent reads the hook's answer from: the agent would
         // then wait for the panel to exit. Mark them not inheritable first.
-        std_handles_not_inheritable();
+        crate::paths::std_handles_not_inheritable();
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
         match cmd.spawn() {
             Ok(_) => Ok(()),
@@ -287,29 +287,6 @@ mod detach {
             Err(_) => {
                 cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
                 cmd.spawn().map(drop)
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    fn std_handles_not_inheritable() {
-        type Handle = *mut core::ffi::c_void;
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetStdHandle(which: u32) -> Handle;
-            fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
-        }
-        const HANDLE_FLAG_INHERIT: u32 = 1;
-        // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE.
-        for which in [-10i32, -11, -12] {
-            // SAFETY: plain Win32 calls on this process's own standard
-            // handles; an invalid or missing handle makes them fail, which
-            // is ignored.
-            unsafe {
-                let h = GetStdHandle(which as u32);
-                if !h.is_null() && h as isize != -1 {
-                    SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
-                }
             }
         }
     }
