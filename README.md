@@ -86,7 +86,13 @@ On Linux and macOS, one command downloads the release binary for your machine, c
 curl -fsSL https://raw.githubusercontent.com/muistio-dev/muistio/main/install.sh | sh
 ```
 
-`MUISTIO_BIN_DIR` picks another folder and `MUISTIO_VERSION=v0.1.0` a release. If the folder is not on your `PATH`, the script says so and prints the line to add. On Windows, download the zip from the [releases page](https://github.com/muistio-dev/muistio/releases) and put `muistio.exe` somewhere on your `PATH`. Then:
+On Windows, in PowerShell, the same for `%LOCALAPPDATA%\Programs\muistio`, which it adds to your user `PATH`; no administrator rights:
+
+```powershell
+irm https://raw.githubusercontent.com/muistio-dev/muistio/main/install.ps1 | iex
+```
+
+`MUISTIO_BIN_DIR` picks another folder and `MUISTIO_VERSION=v0.1.0` a release. On Linux and macOS, if the folder is not on your `PATH`, the script says so and prints the line to add; on Windows `MUISTIO_NO_PATH=1` leaves `PATH` alone. Running either again installs the latest release over the one you have. The archives are also on the [releases page](https://github.com/muistio-dev/muistio/releases). Then:
 
 ```sh
 muistio install            # hooks + MCP server for Claude Code; --agent codex|gemini|cursor for the others

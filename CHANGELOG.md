@@ -4,6 +4,9 @@ All notable changes to Muistio are listed here. Versions follow [Semantic Versio
 
 ## [Unreleased]
 
+- `install.ps1` for Windows: one command in PowerShell downloads the release binary, checks its SHA-256, puts it in `%LOCALAPPDATA%\Programs\muistio` and adds that folder to the user `PATH`, with no administrator rights. A running `muistio` is renamed aside, not overwritten.
+- CI runs both installers against the latest release on every push.
+
 ## [0.1.0] - 2026-12-23
 
 First public version.

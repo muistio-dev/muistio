@@ -97,12 +97,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-latest, ubuntu-22.04-arm, macos-latest]
+        os: [ubuntu-22.04, ubuntu-latest, ubuntu-22.04-arm, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - name: Install the tagged release, then the latest one
+        if: runner.os != 'Windows'
         run: |
           MUISTIO_VERSION="$GITHUB_REF_NAME" MUISTIO_BIN_DIR="$RUNNER_TEMP/bin" sh install.sh
           test "$("$RUNNER_TEMP/bin/muistio" --version)" = "muistio ${GITHUB_REF_NAME#v}"
           MUISTIO_BIN_DIR="$RUNNER_TEMP/latest" sh install.sh
           "$RUNNER_TEMP/latest/muistio" --version
+      - name: Install the tagged release, then the latest one (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:MUISTIO_VERSION = $env:GITHUB_REF_NAME
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          if ((muistio --version) -ne "muistio $($env:GITHUB_REF_NAME.TrimStart('v'))") { throw 'wrong version installed' }
+          $env:MUISTIO_VERSION = ''
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          muistio --version

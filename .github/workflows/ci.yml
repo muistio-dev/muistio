@@ -36,6 +36,41 @@ jobs:
           ln -s "$RUNNER_TEMP/real" "$RUNNER_TEMP/link"
           TMPDIR="$RUNNER_TEMP/link" cargo test --all-targets --no-fail-fast
 
+  # The installers are what most people run first. Run them as a user would,
+  # against the latest release, so a change that breaks one shows on the push.
+  installers:
+    name: installer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: install.sh
+        if: runner.os != 'Windows'
+        run: |
+          HOME="$RUNNER_TEMP/home" sh install.sh
+          "$RUNNER_TEMP/home/.local/bin/muistio" --version
+      - name: install.ps1 (Windows PowerShell 5.1)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          muistio --version
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\muistio'
+          if (([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -notcontains $dir) { throw 'the folder was not added to the user PATH' }
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          if (@(([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -eq $dir).Count -ne 1) { throw 'a second install added the folder again' }
+      - name: install.ps1 (PowerShell 7)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:MUISTIO_BIN_DIR = Join-Path $env:RUNNER_TEMP 'bin7'
+          $env:MUISTIO_NO_PATH = '1'
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          & (Join-Path $env:MUISTIO_BIN_DIR 'muistio.exe') --version
+
   msrv:
     name: minimum supported Rust (1.88)
     runs-on: ubuntu-latest
