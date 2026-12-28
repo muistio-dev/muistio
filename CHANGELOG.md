@@ -4,6 +4,10 @@ All notable changes to Muistio are listed here. Versions follow [Semantic Versio
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-29
+
+- The MCP server tells the agent more plainly when to use it: `search` first when a question touches earlier work, a decision, a convention or a preference, and `worklog` for what changed and when. The line above injected memories says they are a selection and that a search finds the rest. An agent with several memory tools went to the one with the clearest instructions, and that was not Muistio.
+
 ## [0.1.1] - 2026-12-23
 
 - Fixed: a prompt hook could run past the five seconds an agent allows, and lose its answer, while another process was writing to the store. SQLite's timeout is per statement and the hook's small writes each waited two seconds in turn. They now share a budget of 0.4 seconds, after which they are skipped and the memories are still given.

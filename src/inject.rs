@@ -25,7 +25,8 @@ pub const CANDIDATE_POOL: usize = 40;
 pub const ANCHORED_FILE_RELEVANCE: f64 = 10.0;
 
 pub const HEADER: &str = "Muistio memories (best first; SUSPECT = its source changed since it \
-was written, check before relying on it; full text: `muistio show <id>`):";
+was written, check before relying on it; full text: `muistio show <id>`; a selection: for more, \
+Muistio's `search` tool or `muistio search <words>`):";
 
 /// What triggered the injection.
 #[derive(Clone, Copy, Debug)]

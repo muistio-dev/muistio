@@ -36,12 +36,10 @@ use crate::search;
 use crate::store::{ListFilter, Store, julian_now};
 use crate::verify::{Depth, verify_memories};
 
-const INSTRUCTIONS: &str = "Muistio holds memories the user chose to keep: rules (lessons), \
-decisions, facts and events, each optionally anchored to the file lines, commit or URL it came \
-from. Use `search` before answering questions about earlier decisions or conventions. Use \
-`remember` only when the user asks you to remember something, or agrees that a lesson should be \
-kept. A SUSPECT memory's source changed since it was written: check the source before relying \
-on it.";
+/// What the server tells the agent with its tools. An agent with several
+/// memory tools goes to the one that says most clearly when to use it, so
+/// this names the questions and says to start here.
+const INSTRUCTIONS: &str = "Muistio is the user's memory of record: the rules (lessons), decisions, facts and events they chose to keep, each optionally anchored to the file lines, commit or URL it came from. Start here: when a question touches earlier work (a past decision, a convention, a preference, how or why something was done, what was tried before), call Muistio's `search` tool first, before any other source, and open what you need with its `show`. For what was changed and when, call Muistio's `worklog`. The memories given at session start and with a prompt are a short selection, not the whole store: when they do not answer the question, search. Use `remember` only when the user asks you to remember something, or agrees that a lesson should be kept. A SUSPECT memory's source changed since it was written: check the source before relying on it.";
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SearchArgs {
@@ -334,9 +332,11 @@ fn tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "search",
-            "Search memories (this project and global ones), best first. Returns an index: id, \
-             kind, SUSPECT flag, the token cost of opening it, title and a short excerpt. Open \
-             only the ones you need with `show`.",
+            "Search the user's kept memories (this project and global ones), best first. Call \
+             this first when a question touches earlier work, a past decision, a convention or \
+             a preference, also when memories came with the prompt: those are a selection. \
+             Returns an index: id, kind, SUSPECT flag, the token cost of opening it, title and \
+             a short excerpt. Open only the ones you need with `show`.",
             schema_for_type::<SearchArgs>(),
         ),
         Tool::new(

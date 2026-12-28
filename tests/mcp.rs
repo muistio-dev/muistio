@@ -58,6 +58,14 @@ impl Client {
                 .unwrap()
                 .contains("remember")
         );
+        // An agent with several memory tools uses the one that says when:
+        // the instructions name the questions and say to start here.
+        let said = init["result"]["instructions"].as_str().unwrap();
+        assert!(
+            said.contains("call Muistio's `search` tool first")
+                && said.contains("not the whole store"),
+            "{said}"
+        );
         client.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
         client
     }
