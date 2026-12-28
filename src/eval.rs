@@ -342,7 +342,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 }
 
 fn ratio(a: usize, b: usize) -> Option<f64> {
-    (b > 0).then(|| a as f64 / b as f64)
+    (b > 0).then_some(a as f64 / b as f64)
 }
 
 fn group(hook: &str, results: &[&CaseResult], expected: &[usize], found: &[usize]) -> GroupStats {
