@@ -380,23 +380,25 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
             // A resumed transcript already has the line.
             let resumed = input.source.as_deref() == Some("resume");
             let recent_work: Vec<worklog::SessionWork> = match trigger {
-                Trigger::SessionStart if work_log_enabled() && !resumed => worklog::sessions(
-                    &store,
-                    Some(&project),
-                    LAST_SESSION_DAYS,
-                    None,
-                    crate::banner::SESSIONS + 1,
-                )
-                .map(|list| {
-                    list.into_iter()
-                        .filter(|w| w.session_id != session)
-                        .take(crate::banner::SESSIONS)
-                        .collect()
-                })
-                .unwrap_or_else(|e| {
-                    log_line(&format!("work log: {e:#}"));
-                    Vec::new()
-                }),
+                Trigger::SessionStart if work_log_enabled() && !resumed => {
+                    worklog::sessions_within(
+                        &store,
+                        &project,
+                        LAST_SESSION_DAYS,
+                        crate::banner::SESSIONS + 1,
+                        worklog::SESSIONS_BUDGET,
+                    )
+                    .map(|list| {
+                        list.into_iter()
+                            .filter(|w| w.session_id != session)
+                            .take(crate::banner::SESSIONS)
+                            .collect()
+                    })
+                    .unwrap_or_else(|e| {
+                        log_line(&format!("work log: {e:#}"));
+                        Vec::new()
+                    })
+                }
                 _ => Vec::new(),
             };
             let last_work = recent_work.first().cloned();
@@ -522,7 +524,7 @@ pub fn handle(event: &str, input: &HookInput, db_path: &Path) -> Result<Option<V
             if work_log_enabled() {
                 crate::deadline::stage("git log");
                 let store = Store::open_for_hook(db_path)?;
-                if let Err(e) = worklog::refresh_commits(&store, session) {
+                if let Err(e) = worklog::refresh_commits(&store, session, worklog::REFRESH_BUDGET) {
                     log_line(&format!("work log: {e:#}"));
                 }
             }

@@ -15,7 +15,7 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 getrandom = "0.4.4"
 rmcp = { version = "3.15.0", default-features = false, features = ["server", "transport-io"] }
-rusqlite = { version = "0.40.2", features = ["bundled", "backup", "functions"] }
+rusqlite = { version = "0.40.2", features = ["bundled", "backup", "functions", "hooks"] }
 schemars = "1.2.3"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }

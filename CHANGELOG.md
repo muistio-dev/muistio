@@ -4,6 +4,10 @@ All notable changes to Muistio are listed here. Versions follow [Semantic Versio
 
 ## [Unreleased]
 
+- Fixed: at the end of a turn, a session that had edited files in many repositories or worktrees ran git for each of them in turn, ran out of time, and started over after every later turn, so its commits were never recorded and its lesson suggestions were lost. Repositories are now asked side by side, for at most 1.5 seconds, each is remembered as it answers, and one whose `HEAD` has not moved is not asked again.
+- Session start gives the line about earlier sessions at most half a second; on a machine short of memory it is left out instead of costing the memories.
+- Hooks that log at the same moment no longer write into each other's lines.
+
 ## [0.1.2] - 2026-12-29
 
 - The MCP server tells the agent more plainly when to use it: `search` first when a question touches earlier work, a decision, a convention or a preference, and `worklog` for what changed and when. The line above injected memories says they are a selection and that a search finds the rest. An agent with several memory tools went to the one with the clearest instructions, and that was not Muistio.

@@ -95,6 +95,10 @@ pub fn log_line(message: &str) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
+    append_line(&path, message);
+}
+
+fn append_line(path: &Path, message: &str) {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -102,10 +106,14 @@ pub fn log_line(message: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)
+        .open(path)
     {
+        // One write for the whole line: formatting straight into the file
+        // writes it piece by piece, and hooks that log at the same moment
+        // then end up inside each other's lines.
         let one_line = message.replace(['\r', '\n'], " | ");
-        let _ = writeln!(f, "{} {one_line}", utc_stamp(secs));
+        let line = format!("{} {one_line}\n", utc_stamp(secs));
+        let _ = f.write_all(line.as_bytes());
     }
 }
 
@@ -300,6 +308,32 @@ mod tests {
             real.as_ref().is_none_or(|r| !path.starts_with(r)),
             "{path:?}"
         );
+    }
+
+    #[test]
+    fn lines_logged_at_the_same_moment_stay_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.log");
+        std::thread::scope(|s| {
+            for n in 0..8 {
+                let path = &path;
+                s.spawn(move || {
+                    for _ in 0..100 {
+                        append_line(path, &format!("writer {n} says\nits piece"));
+                    }
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 800);
+        for line in text.lines() {
+            let (stamp, rest) = line.split_once(' ').unwrap();
+            assert!(stamp.len() == 20 && stamp.ends_with('Z'), "{line}");
+            assert!(
+                rest.starts_with("writer ") && rest.ends_with(" says | its piece"),
+                "{line}"
+            );
+        }
     }
 
     #[test]

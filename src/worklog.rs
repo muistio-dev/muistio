@@ -15,15 +15,17 @@
 //! memory, so it cannot crowd out what the owner chose to keep. Commit
 //! subjects pass through [`crate::redact::scrub`].
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 
 use crate::anchor::git;
 use crate::inject::clip;
-use crate::paths::{detect_project, git_root, normalize_path};
+use crate::paths::{detect_project, normalize_path};
 use crate::store::Store;
 
 /// Tools whose file argument is written, not only read.
@@ -63,10 +65,26 @@ pub fn record_edit(store: &Store, session: &str, cwd: &Path, raw: &str, tool: &s
     Ok(())
 }
 
+/// How long the `Stop` hook looks for commits. What it did not get to is
+/// looked up after a later turn.
+pub const REFRESH_BUDGET: Duration = Duration::from_millis(1500);
+
+/// Most git processes at a time.
+const GIT_WORKERS: usize = 8;
+
 /// Find the commits that touched this session's files since its first
-/// edit, in every repository it edited. Runs git only when files were
-/// edited since the last refresh. Returns how many commits are new.
-pub fn refresh_commits(store: &Store, session: &str) -> Result<usize> {
+/// edit, in every repository it edited, within `budget`. Does nothing
+/// unless files were edited since the last complete refresh. Returns how
+/// many commits are new.
+///
+/// A session that works through subagents can edit files in dozens of
+/// worktrees, and git takes a tenth of a second or more to start on
+/// Windows. So a repository whose `HEAD` has not moved since it was last
+/// looked at is not asked again, the rest are asked side by side, and each
+/// is recorded as it answers: a refresh cut short goes on where it stopped
+/// instead of starting over after every turn.
+pub fn refresh_commits(store: &Store, session: &str, budget: Duration) -> Result<usize> {
+    let started = Instant::now();
     let conn = store.connection();
     let due: Option<String> = conn
         .query_row(
@@ -80,31 +98,53 @@ pub fn refresh_commits(store: &Store, session: &str) -> Result<usize> {
     if due.is_none() {
         return Ok(0);
     }
+    // Stamped with the time before looking: what happens meanwhile is new.
+    let now: String = conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |r| {
+        r.get(0)
+    })?;
     let since: String = conn.query_row(
         "SELECT min(first_at) FROM work_file WHERE session_id = ?1",
         [session],
         |r| r.get(0),
     )?;
-    let mut stmt = conn.prepare("SELECT path FROM work_file WHERE session_id = ?1")?;
+    let mut stmt =
+        conn.prepare("SELECT path FROM work_file WHERE session_id = ?1 ORDER BY last_at DESC")?;
     let paths: Vec<String> = stmt
         .query_map([session], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    // Group files by repository, as pathspecs relative to its root.
-    let mut repos: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Group files by repository, as pathspecs relative to its root. The
+    // repositories edited last come first.
+    let mut roots = Roots::default();
+    let mut repos: Vec<(String, Vec<String>)> = Vec::new();
+    let mut place: HashMap<String, usize> = HashMap::new();
     for p in &paths {
-        let Some(root) = git_root(Path::new(p)) else {
+        let Some(root) = roots.of(Path::new(p)) else {
             continue;
         };
         let root = normalize_path(&root, &root);
         if let Some(rel) = p.strip_prefix(&format!("{root}/")) {
-            repos
-                .entry(root)
-                .or_default()
-                .push(format!(":(icase){rel}"));
+            let at = *place.entry(root.clone()).or_insert_with(|| {
+                repos.push((root, Vec::new()));
+                repos.len() - 1
+            });
+            repos[at].1.push(format!(":(icase){rel}"));
         }
     }
-    let mut added = 0;
-    for (root, specs) in &repos {
+    let mut waiting = VecDeque::new();
+    for (root, specs) in repos {
+        let looked: Option<f64> = conn
+            .query_row(
+                "SELECT (julianday(refreshed_at) - 2440587.5) * 86400.0 FROM work_session \
+                 WHERE session_id = ?1",
+                [repo_key(session, &root)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(looked) = looked
+            && head_moved_at(Path::new(&root)).is_some_and(|moved| moved + 2.0 < looked)
+        {
+            continue;
+        }
         let mut args: Vec<String> = vec![
             "log".into(),
             format!("--since={since}"),
@@ -112,29 +152,124 @@ pub fn refresh_commits(store: &Store, session: &str) -> Result<usize> {
             format!("-n{MAX_COMMITS}"),
             "--".into(),
         ];
-        args.extend(specs.iter().take(200).cloned());
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let Ok(Some(out)) = git(Path::new(root), &refs) else {
-            continue;
+        args.extend(specs.into_iter().take(200));
+        waiting.push_back((root, args));
+    }
+    let asked = waiting.len();
+    let answers = ask_git(waiting, started, budget);
+    let mut added = 0;
+    let mut answered = 0;
+    while answered < asked {
+        let Ok((root, out)) = answers.recv_timeout(budget.saturating_sub(started.elapsed())) else {
+            break;
         };
+        let tx = store.write_tx()?;
         for line in out.lines() {
             let Some((sha, subject)) = line.split_once('\t') else {
                 continue;
             };
-            added += conn.execute(
+            added += tx.execute(
                 "INSERT OR IGNORE INTO work_commit (session_id, repo, sha, subject) \
                  VALUES (?1, ?2, ?3, ?4)",
                 params![session, root, sha, crate::redact::scrub(subject).text],
             )?;
         }
+        stamp(&tx, &repo_key(session, &root), &now)?;
+        tx.commit()?;
+        answered += 1;
     }
-    conn.execute(
-        "INSERT INTO work_session (session_id, refreshed_at) \
-         VALUES (?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) \
-         ON CONFLICT (session_id) DO UPDATE SET refreshed_at = excluded.refreshed_at",
-        [session],
-    )?;
+    if answered == asked {
+        stamp(conn, session, &now)?;
+    }
     Ok(added)
+}
+
+/// The key a repository of a session has in `work_session`, beside the
+/// session's own row.
+fn repo_key(session: &str, root: &str) -> String {
+    format!("{session}\t{root}")
+}
+
+fn stamp(conn: &rusqlite::Connection, key: &str, at: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO work_session (session_id, refreshed_at) VALUES (?1, ?2) \
+         ON CONFLICT (session_id) DO UPDATE SET refreshed_at = excluded.refreshed_at",
+        [key, at],
+    )?;
+    Ok(())
+}
+
+/// Run git for each repository, a few at a time, and send what it said
+/// (nothing, when it failed). The threads are not waited for: one that is
+/// still running when the time is up ends with the process.
+fn ask_git(
+    waiting: VecDeque<(String, Vec<String>)>,
+    started: Instant,
+    budget: Duration,
+) -> mpsc::Receiver<(String, String)> {
+    let (tx, rx) = mpsc::channel();
+    let workers = GIT_WORKERS.min(waiting.len());
+    let waiting = Arc::new(Mutex::new(waiting));
+    for _ in 0..workers {
+        let (tx, waiting) = (tx.clone(), waiting.clone());
+        std::thread::spawn(move || {
+            while started.elapsed() < budget {
+                let Some((root, args)) = waiting.lock().ok().and_then(|mut w| w.pop_front()) else {
+                    return;
+                };
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                let out = git(Path::new(&root), &refs).ok().flatten();
+                if tx.send((root, out.unwrap_or_default())).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    rx
+}
+
+/// Repository roots by folder, each folder looked at once.
+#[derive(Default)]
+struct Roots(HashMap<PathBuf, Option<PathBuf>>);
+
+impl Roots {
+    fn of(&mut self, file: &Path) -> Option<PathBuf> {
+        let mut passed = Vec::new();
+        let mut found = None;
+        for dir in file.ancestors() {
+            if let Some(known) = self.0.get(dir) {
+                found = known.clone();
+                break;
+            }
+            passed.push(dir.to_path_buf());
+            if dir.join(".git").exists() {
+                found = Some(dir.to_path_buf());
+                break;
+            }
+        }
+        for dir in passed {
+            self.0.insert(dir, found.clone());
+        }
+        found
+    }
+}
+
+/// When the repository's `HEAD` last moved (a commit, a checkout, a reset),
+/// in seconds since 1970, from its reflog. `None` when it keeps none.
+fn head_moved_at(root: &Path) -> Option<f64> {
+    let dot = root.join(".git");
+    let dir = if dot.is_dir() {
+        dot
+    } else {
+        // A linked worktree: `.git` is a file that names its folder.
+        let text = std::fs::read_to_string(&dot).ok()?;
+        root.join(text.strip_prefix("gitdir:")?.trim())
+    };
+    let moved = std::fs::metadata(dir.join("logs").join("HEAD"))
+        .and_then(|m| m.modified())
+        .ok()?;
+    let since_epoch = moved.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(since_epoch.as_secs_f64())
 }
 
 /// One session's work.
@@ -228,6 +363,27 @@ pub fn sessions(
     Ok(out)
 }
 
+/// How long session start reads the work log. The line about earlier
+/// sessions is an extra; the memories that follow it are not.
+pub const SESSIONS_BUDGET: Duration = Duration::from_millis(500);
+
+/// [`sessions`] in `project`, given up when it takes longer than `budget`
+/// (a machine short of memory or disk).
+pub fn sessions_within(
+    store: &Store,
+    project: &str,
+    days: f64,
+    limit: usize,
+    budget: Duration,
+) -> Result<Vec<SessionWork>> {
+    let started = Instant::now();
+    let conn = store.connection();
+    conn.progress_handler(500, Some(move || started.elapsed() > budget))?;
+    let found = sessions(store, Some(project), days, None, limit);
+    conn.progress_handler(0, None::<fn() -> bool>)?;
+    found
+}
+
 /// `2026-12-17T23:30:12.000Z` as `2026-12-17 23:30` (UTC): ISO 8601 order,
 /// which reads the same in every language.
 pub fn short_time(iso: &str) -> String {
@@ -306,6 +462,9 @@ pub fn last_session_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Time enough for git on a busy test machine.
+    const LONG: Duration = Duration::from_secs(120);
 
     fn store_with_edits() -> (tempfile::TempDir, Store, String) {
         let dir = tempfile::tempdir().unwrap();
@@ -436,9 +595,9 @@ mod tests {
         ]);
         std::fs::write(repo.join("other.rs"), "2").unwrap();
         run(&["commit", "-q", "-am", "another session's commit"]);
-        assert_eq!(refresh_commits(&store, "s").unwrap(), 1);
+        assert_eq!(refresh_commits(&store, "s", LONG).unwrap(), 1);
         assert_eq!(
-            refresh_commits(&store, "s").unwrap(),
+            refresh_commits(&store, "s", LONG).unwrap(),
             0,
             "nothing new to look up"
         );
@@ -448,5 +607,98 @@ mod tests {
             w.commits[0].1,
             "change mine with PASSWORD=[REDACTED:secret]"
         );
+    }
+
+    #[test]
+    fn a_repository_is_asked_again_only_when_its_head_moved() {
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return; // no git on this machine
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let main = crate::paths::physical(dir.path()).join("app");
+        std::fs::create_dir_all(&main).unwrap();
+        let run = |at: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(at)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            assert!(ok, "git {args:?}");
+        };
+        run(&main, &["init", "-q"]);
+        run(&main, &["commit", "-q", "--allow-empty", "-m", "start"]);
+        // A linked worktree, whose `.git` is a file.
+        let tree = main.parent().unwrap().join("tree");
+        run(&main, &["worktree", "add", "-q", &tree.to_string_lossy()]);
+        assert!(head_moved_at(&main).is_some() && head_moved_at(&tree).is_some());
+
+        let store = Store::open_in_memory().unwrap();
+        let conn = store.connection();
+        let edit_and_commit = |at: &Path, subject: &str| {
+            let file = at.join("a.rs");
+            std::fs::write(&file, subject).unwrap();
+            record_edit(&store, "s", at, &file.to_string_lossy(), "Edit").unwrap();
+            conn.execute(
+                "UPDATE work_file SET first_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-5 seconds'), \
+                 last_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+1 hour')",
+                [],
+            )
+            .unwrap();
+            run(at, &["add", "."]);
+            run(at, &["commit", "-q", "-m", subject]);
+        };
+        edit_and_commit(&main, "one");
+        edit_and_commit(&tree, "two");
+
+        // No time: nothing found, and nothing marked as looked at.
+        assert_eq!(refresh_commits(&store, "s", Duration::ZERO).unwrap(), 0);
+        let rows = || -> i64 {
+            conn.query_row("SELECT count(*) FROM work_session", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(rows(), 0);
+        assert_eq!(refresh_commits(&store, "s", LONG).unwrap(), 2);
+        assert_eq!(rows(), 3, "the session and its two repositories");
+
+        // As if both were looked at after this commit: neither is asked.
+        edit_and_commit(&tree, "three");
+        let looked = |shift: &str| {
+            conn.execute(
+                "UPDATE work_session SET refreshed_at = \
+                 strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1) WHERE session_id <> 's'",
+                [shift],
+            )
+            .unwrap();
+        };
+        looked("+1 hour");
+        assert_eq!(refresh_commits(&store, "s", LONG).unwrap(), 0);
+        // Looked at before it: the worktree's HEAD has moved since.
+        looked("-1 hour");
+        assert_eq!(refresh_commits(&store, "s", LONG).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_work_log_that_takes_too_long_is_given_up_and_the_store_still_reads() {
+        let (_dir, store, project) = store_with_edits();
+        for n in 0..500 {
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO work_file (session_id, session_project, project, path, shown, tool) \
+                     VALUES ('big', ?1, ?1, ?2, ?2, 'Edit')",
+                    params![project, format!("{project}/{n}.rs")],
+                )
+                .unwrap();
+        }
+        assert!(sessions_within(&store, &project, 7.0, 3, Duration::ZERO).is_err());
+        let all = sessions_within(&store, &project, 7.0, 3, LONG).unwrap();
+        assert_eq!(all.len(), 3);
     }
 }
