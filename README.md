@@ -6,7 +6,7 @@
 
 ## Status
 
-**Version 0.1.2.** Its author has used it every day since 2026-12-17, on Windows with Claude Code. The tests pass on Linux, macOS and Windows on every push; on macOS it has not yet been used day to day.
+**Version 0.1.3.** Its author has used it every day since 2026-12-17, on Windows with Claude Code. The tests pass on Linux, macOS and Windows on every push; on macOS it has not yet been used day to day.
 
 Works and is tested (218 tests, plus an opt-in latency measurement):
 
